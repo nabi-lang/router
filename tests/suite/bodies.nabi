@@ -1,0 +1,83 @@
+use sup::get;
+use pkg::{Context, Failure, Method, Response, Router, Tester};
+use http::Body;
+
+#[derive(json::Json, Debug, PartialEq)]
+struct Item { name: str; qty: u8 = 1; }
+
+async fn echo(c: Context) throws (Failure) -> Response { pkg::json(try await c.json::<Item>(), status: 201) }
+
+async fn form(c: Context) throws (Failure) -> Response {
+    let f = try await c.form();
+    Response::text(f"{try f.get::<str>("name")} {try f.opt::<i32>("n") ?? -1} {f.all("tag"):?}")
+}
+
+fn app() -> Tester {
+    Tester::new(Router::new()
+        .max_body(100)
+        .post("/json", echo)
+        .post("/form", form)
+        .post("/text", async |c: Context| Response::text(try await c.text()))
+        .get("/q", async |c: Context| Response::text(f"{try c.query::<i64>("n"):?} {c.query_form().all("t"):?}")))
+}
+
+#[test]
+fn json_bodies() {
+    let t = app();
+    let send = |ty: str, body: str| task::block_on(t.send(t.request(Method::POST, "/json").header("content-type", ty).with_body(Body::from_str(body))));
+    let r = send("application/json; charset=utf-8", "{\"name\": \"pen\", \"qty\": 3}");
+    assert(r.status == 201 && try! r.json::<Item>() == Item { name: "pen", qty: 3 });
+    assert(send("application/vnd.api+json", "{\"name\": \"pen\"}").status == 201);
+    // What a form on another site can send is not taken for JSON.
+    for ty in ["text/plain", "application/x-www-form-urlencoded", "", "multipart/form-data", "text/json"] { assert(send(ty, "{\"name\": \"pen\"}").status == 415, ty); }
+    for b in ["", "{", "[]", "{\"name\": 1}", "{\"qty\": 1}", "{\"name\": \"a\", \"qty\": 300}", "[".repeat(99)] {
+        let r = send("application/json", b);
+        assert(r.status == 400 && r.header("content-type") == "application/json", f"{b}: {r.status} {r.text()}");
+    }
+    assert(send("application/json", "\"" + "x".repeat(200) + "\"").status == 413);
+}
+
+#[test]
+fn forms() {
+    let t = app();
+    task::block_on(async {
+        assert_eq((await t.post_form("/form", [("name", "a & b=\u{e9}"), ("tag", "1"), ("tag", "2")])).text(), "a & b=\u{e9} -1 [\"1\", \"2\"]");
+        let r = await t.post_form("/form", []);
+        assert(r.status == 400 && r.text().contains("`name` is missing"));
+        assert((await t.post_form("/form", [("name", "a"), ("n", "x")])).text().contains("`n` cannot be read"));
+        assert((await t.post_json("/form", 1)).status == 415);
+    });
+}
+
+#[test]
+fn queries() {
+    assert_eq(get(Router::new().get("/q", async |c: Context| Response::text(f"{try c.query::<i64>("n"):?}")), "/q").text(), "none");
+    let t = app();
+    task::block_on(async {
+        assert_eq((await t.get("/q?n=5&t=a+b&t=%26")).text(), "5 [\"a b\", \"&\"]");
+        assert((await t.get("/q?n=five")).status == 400);
+    });
+}
+
+#[test]
+fn limits() {
+    let t = app();
+    task::block_on(async {
+        assert((await t.send(t.request(Method::POST, "/text").text("x".repeat(100)))).status == 200);
+        assert((await t.send(t.request(Method::POST, "/text").text("x".repeat(101)))).status == 413);
+        // One that does not say its length.
+        let (w, b) = Body::channel(4);
+        _ = task::spawn(async { for _ in 0..20 { _ = try? await w.send_str("x".repeat(20)); } w.finish(); });
+        assert((await t.send(t.request(Method::POST, "/text").with_body(b))).status == 413);
+        assert((await t.send(t.request(Method::POST, "/text").with_body(Body::from_bytes([0xffu8, 0xfe])))).status == 400);
+    });
+}
+
+#[test]
+fn replies() {
+    assert(pkg::redirect("/a?b=c").headers.get("location") == "/a?b=c");
+    for bad in ["https://evil.example/", "//evil.example", "/\\evil.example", "/a\r\nset-cookie: x=1", "", "javascript:alert(1)"] {
+        assert(pkg::redirect(bad).headers.get("location") == "/", bad);
+    }
+    assert(pkg::no_content().status.as_u16() == 204);
+}

@@ -1,0 +1,67 @@
+//! A span and a measurement for every request, with the trace package.
+
+use pkg::{Context, Middleware, Next, Response};
+use log::kv;
+use trace::{Kind, SpanContext};
+
+/// Middleware that puts a span around each request, named by its method
+/// and route, and records how long it took in the histogram
+/// `http.server.request.duration`. Handlers start spans under it with
+/// `Context::start`. Put it first, so it sees everything.
+///
+/// `trust_parent`: continue the trace of a caller's `traceparent`. Leave
+/// it off where anyone can call: a caller could fill your traces, or join
+/// them.
+///
+/// ```nabi
+/// use router::{Context, Response, Router, Tester};
+/// let out = trace::Memory::new();
+/// trace::install(trace::Tracer::new("shop").exporter(out));
+/// let app = Router::new()
+///     .with(router::tracing())
+///     .get("/users/{id}", async |c: Context| {
+///         let q = c.start("db.query");
+///         q.end();
+///         Response::text("ada")
+///     });
+/// _ = task::block_on(Tester::new(app).get("/users/7"));
+/// assert(out.spans().map(|s| s.name).to_list() == ["db.query", "GET /users/{id}"]);
+/// ```
+pub fn tracing(trust_parent: bool = false) -> Middleware {
+    let took = trace::histogram("http.server.request.duration", "s");
+    async |c: Context, next: Next| { await around(c, next, trust_parent, took) }
+}
+
+async fn around(c: Context, next: Next, trust_parent: bool, took: trace::Histogram) -> Response {
+    let from: SpanContext | none = if trust_parent {
+        SpanContext::parse(c.header("traceparent") ?? "", c.header("tracestate") ?? "")
+    } else {
+        none
+    };
+    // Names and series must be few: an odd method or a raw path has
+    // no end of values.
+    let m = c.method().as_str();
+    let method = if m in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] { m } else { "_OTHER" };
+    let name = if c.route.is_empty() { method } else { f"{method} {c.route}" };
+    let (route, id, path) = (c.route, c.id, c.path());
+    let began = Instant::now();
+    let s = trace::span(name, parent: from);
+    if s.recording() {
+        s.kind(Kind::Server);
+        s.set("http.request.method", method);
+        if !route.is_empty() { s.set("http.route", route); }
+        // Without the query, which may hold secrets.
+        s.set("url.path", path);
+        s.set("request.id", id);
+    }
+    c.span = s.context();
+    let r = await next.run(c);
+    let st = r.status.as_u16();
+    s.set("http.response.status_code", st);
+    if st >= 500 { s.fail(f"answered {st}"); }
+    if trace::enabled() {
+        took.record(began.elapsed().as_secs_f64(), [kv("http.request.method", method), kv("http.route", route), kv("http.response.status_code", st)]);
+    }
+    s.end();
+    r
+}

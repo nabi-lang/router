@@ -1,0 +1,73 @@
+//! Answers: `json`, `html`, `redirect`, `no_content`. Plain text and
+//! bytes are `Response::text` and `Response::bytes`.
+
+use http::{Response, StatusCode};
+use json::ToJson;
+
+fn status(n: u16) -> StatusCode { try StatusCode::new(n) catch _ { StatusCode::INTERNAL_SERVER_ERROR } }
+
+/// `v` as JSON: a `json::Value`, a type with `#[derive(json::Json)]`, a
+/// list or dict of them.
+///
+/// ```nabi
+/// #[derive(json::Json)]
+/// struct User { id: i64; name: str; }
+/// let r = router::json(User { id: 7, name: "ada" }, status: 201);
+/// assert(r.status.as_u16() == 201 && r.headers.get("content-type") == "application/json");
+/// ```
+pub fn json<T: ToJson>(v: T, status: u16 = 200) -> Response {
+    let r = Response::text(json::to_str(v));
+    r.headers.insert("content-type", "application/json");
+    r.with_status(pkg::reply::status(status))
+}
+
+/// An HTML page. What comes from a user must be escaped before it is put
+/// in: `router::escape`.
+///
+/// ```nabi
+/// let r = router::html(f"<h1>{router::escape("<b>")}</h1>");
+/// assert(r.headers.get("content-type") == "text/html; charset=utf-8");
+/// ```
+pub fn html(s: str) -> Response {
+    let r = Response::text(s);
+    r.headers.insert("content-type", "text/html; charset=utf-8");
+    r
+}
+
+/// `s` with the characters HTML gives a meaning written as entities.
+///
+/// ```nabi
+/// assert(router::escape("<a href='x'>&") == "&lt;a href=&#39;x&#39;&gt;&amp;");
+/// ```
+pub fn escape(s: str) -> str {
+    let out = StrBuf::new();
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out.to_str()
+}
+
+/// Send the client to `to` with a GET (303). `to` is a path of this site:
+/// a redirect to where a request says would send people anywhere, so
+/// anything else becomes `/`.
+///
+/// ```nabi
+/// assert(router::redirect("/users/7").headers.get("location") == "/users/7");
+/// assert(router::redirect("//evil.example").headers.get("location") == "/");
+/// ```
+pub fn redirect(to: str) -> Response {
+    let r = Response::new(StatusCode::SEE_OTHER);
+    let ours = to.starts_with("/") && !to.starts_with("//") && !to.contains("\\") && to.as_bytes().iter().all(|b| b > 0x20 && b != 0x7f);
+    r.headers.append("location", if ours { to } else { "/" });
+    r
+}
+
+/// 204, nothing more to say.
+pub fn no_content() -> Response { Response::new(StatusCode::NO_CONTENT) }

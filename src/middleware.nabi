@@ -1,0 +1,97 @@
+//! Middleware that comes with the package: `cors`, `timeout`.
+
+use pkg::{Context, Middleware, Next, fail};
+use core::task::TimeoutError;
+use http::{Method, Response, StatusCode};
+
+/// Which other sites may call this one from a browser.
+///
+/// ```nabi
+/// let c = router::Cors { origins: ["https://app.example"], credentials: true };
+/// assert(c.methods.contains("GET"));
+/// ```
+#[derive(Clone, Debug)]
+pub struct Cors {
+    /// Origins as browsers send them: `https://app.example`, with the port
+    /// when it is not the usual one. `["*"]` is any site; it cannot go
+    /// with `credentials`.
+    pub origins: List<str>;
+    pub methods: List<str> = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+    /// Request headers a script may set besides the simple ones.
+    pub headers: List<str> = ["content-type", "authorization"];
+    /// Response headers a script may read besides the simple ones.
+    pub expose: List<str> = ["x-request-id"];
+    /// Let the browser send cookies along.
+    pub credentials: bool = false;
+    /// How long a browser may keep the answer to its question.
+    pub max_age: Duration = Duration::hours(1);
+}
+
+/// Middleware that lets the sites of `c` call this one, and answers the
+/// browser's questions about it. Throws on settings that browsers refuse
+/// or that would let any site act for a user.
+///
+/// ```nabi
+/// use router::{Context, Cors, Response, Router};
+/// let app = Router::new()
+///     .with(try! router::cors(Cors { origins: ["https://app.example"] }))
+///     .get("/", async |c: Context| Response::text("hi"));
+/// assert((try? router::cors(Cors { origins: ["*"], credentials: true })) is none);
+/// ```
+pub fn cors(c: Cors) throws (ValueError) -> Middleware {
+    let any = "*" in c.origins;
+    if c.origins.is_empty() { throw ValueError::new("`Cors.origins` is empty: list the sites, like `https://app.example`"); }
+    if any && c.credentials { throw ValueError::new("`Cors.origins` is `*` with `credentials`: then any site could act for a logged-in user; list the sites"); }
+    for o in c.origins {
+        let u = try? http::Uri::parse(o);
+        let plain = o == "*" || match u {
+            x: http::Uri => x.host is str && (x.scheme == "https" || x.scheme == "http") && x.path.is_empty() && x.query is none && x.userinfo is none && o == o.to_lowercase(),
+            none => false,
+        };
+        if !plain { throw ValueError::new(f"`{o}` in `Cors.origins` is not an origin: write scheme and host only, like `https://app.example`"); }
+    }
+    for h in c.headers + c.expose + c.methods {
+        if !http::headers::is_token(h) { throw ValueError::new(f"`{h}` in `Cors` is not a name"); }
+    }
+    let origins = c.origins.clone().freeze();
+    let (methods, headers, expose) = (c.methods.join(", "), c.headers.join(", "), c.expose.join(", "));
+    let (cred, age) = (c.credentials, c.max_age.as_secs());
+    async |c: Context, next: Next| {
+        let from = c.header("origin") ?? "";
+        let ok = !from.is_empty() && (any || origins.iter().any(|o| o == from));
+        let asks = c.method() == Method::OPTIONS && c.header("access-control-request-method") is str;
+        let r = if asks { Response::new(StatusCode::NO_CONTENT) } else { await next.run(c) };
+        if !any { vary(r, "origin"); }
+        if !ok { return r; }
+        r.headers.insert("access-control-allow-origin", if any { "*" } else { from });
+        if cred { r.headers.insert("access-control-allow-credentials", "true"); }
+        if asks {
+            r.headers.insert("access-control-allow-methods", methods);
+            r.headers.insert("access-control-allow-headers", headers);
+            r.headers.insert("access-control-max-age", f"{age}");
+        } else if !expose.is_empty() {
+            r.headers.insert("access-control-expose-headers", expose);
+        }
+        r
+    }
+}
+
+fn vary(r: Response, name: str) {
+    if !r.headers.has_token("vary", name) { r.headers.append("vary", name); }
+}
+
+/// Middleware that answers 503 when the rest takes longer than `d`. The
+/// handler is stopped where it waits.
+///
+/// ```nabi
+/// use router::{Context, Response, Router};
+/// let slow = async |c: Context| { await task::sleep(Duration::secs(5)); Response::text("done") };
+/// let app = Router::new().with(router::timeout(Duration::ms(10))).get("/", slow);
+/// assert(task::block_on(router::Tester::new(app).get("/")).status == 503);
+/// ```
+pub fn timeout(d: Duration) -> Middleware {
+    async |c: Context, next: Next| {
+        let id = c.id;
+        try await task::within(d, next.run(c)) catch _: TimeoutError { fail(503, "this took too long").response(id) }
+    }
+}

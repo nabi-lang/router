@@ -1,0 +1,437 @@
+//! `Router`: the routes and middleware of a service, and `App`, what
+//! they become once put together.
+
+use pkg::files;
+use pkg::{Context, Failure, Session, fail};
+use core::future::{AsyncFuture, TryAsyncFuture};
+use core::io::IoError;
+use http::{Method, Request, Response, StatusCode};
+use log::kv;
+
+/// Middleware: it gets the request, passes it on with `next.run(c)`, and
+/// gives back that answer, or one of its own. `Next::run` never throws:
+/// an error has become its answer by then.
+///
+/// ```nabi
+/// use router::{Context, Failure, Next, Response, Router};
+///
+/// async fn only_ada(c: Context, next: Next) -> Response {
+///     if c.header("x-user") != "ada" { return router::fail(403, "not for you").response(c.id); }
+///     await next.run(c)
+/// }
+///
+/// let app = Router::new().with(only_ada).get("/", async |c: Context| Response::text("hi"));
+/// assert(task::block_on(router::Tester::new(app).get("/")).status == 403);
+/// ```
+pub type Middleware = fn(Context, Next) -> AsyncFuture<Response> + Send + Sync;
+
+/// What `Router::on_error` takes: the answer to an error, or `none` to
+/// leave it a 500.
+pub type ErrorMap = fn(any) -> (Failure | none) + Send + Sync;
+
+type Handler = fn(Context, ErrorMap | none) -> AsyncFuture<Response> + Send + Sync;
+
+/// What a handler gives back: the future of an `async fn`, one that
+/// throws or one that does not. There is nothing to implement.
+///
+/// ```nabi
+/// use router::{Context, Failure, Response, Router};
+/// async fn calm(c: Context) -> Response { Response::text("hi") }
+/// async fn picky(c: Context) throws (Failure) -> Response { throw router::fail(403, "no") }
+/// let app = Router::new().get("/a", calm).get("/b", picky);
+/// assert(task::block_on(router::Tester::new(app).get("/b")).status == 403);
+/// ```
+#[sealed]
+pub trait Answer {
+    /// The answer, errors turned into theirs.
+    fn settle(self, at: Place, map: ErrorMap | none) -> AsyncFuture<Response>;
+}
+
+/// Which request an error came from.
+pub struct Place {
+    id: str;
+    method: str;
+    route: str;
+}
+
+impl Answer for AsyncFuture<Response> {
+    fn settle(self, at: Place, map: ErrorMap | none) -> AsyncFuture<Response> { self }
+}
+
+impl<E: Send + Debug> Answer for TryAsyncFuture<Response, E> {
+    fn settle(self, at: Place, map: ErrorMap | none) -> AsyncFuture<Response> { caught(self, at, map) }
+}
+
+async fn caught<E: Send + Debug>(f: TryAsyncFuture<Response, E>, at: Place, map: ErrorMap | none) -> Response {
+    try await f catch e {
+        let text = f"{e:?}";
+        let a: any = e;
+        if a is Failure { return a.response(at.id); }
+        if let m: ErrorMap = map {
+            if let f: Failure = m(a) { return f.response(at.id); }
+        }
+        log::error("a request failed", [kv("request_id", at.id), kv("method", at.method), kv("route", at.route), kv("error", text)]);
+        fail(500, "internal server error").response(at.id)
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum Seg {
+    Lit(str),
+    Param(str),
+    /// The rest of the path, one segment at least.
+    Rest(str),
+}
+
+struct Route {
+    method: Method;
+    pattern: str;
+    segs: FrozenList<Seg>;
+    around: FrozenList<Middleware>;
+    run: Handler;
+}
+
+/// The routes and middleware of a service. Each method gives the router
+/// back, so calls chain.
+///
+/// A pattern is a path with `{name}` for a part that varies and
+/// `{name..}` at its end for all the rest. The most exact pattern wins,
+/// whatever the order: `/users/new` before `/users/{id}`.
+///
+/// ```nabi
+/// use router::{Context, Failure, Response, Router};
+///
+/// async fn hello(c: Context) throws (Failure) -> Response {
+///     Response::text(f"hello {try c.param::<str>("name")}")
+/// }
+///
+/// let app = Router::new()
+///     .get("/", async |c: Context| Response::text("home"))
+///     .get("/hello/{name}", hello);
+/// let r = task::block_on(router::Tester::new(app).get("/hello/ada%20l"));
+/// assert(r.status == 200 && r.text() == "hello ada l");
+/// ```
+pub struct Router {
+    routes: List<Route>;
+    mids: List<Middleware>;
+    map: ErrorMap | none;
+    max: usize;
+    trust: bool;
+}
+
+impl Router {
+    /// No routes, no middleware, bodies up to 1 MiB.
+    pub fn new() -> Router { Router { routes: List::new(), mids: List::new(), map: none, max: 1048576, trust: false } }
+
+    /// Answer `method` on `pattern` with `h`, an `async fn` from a
+    /// `Context` to a `Response`. One that can fail names its errors:
+    /// `throws (router::Failure)`, or with those of what it calls, `throws
+    /// (Failure | PostgresError)`. A bare `throws` is refused: errors of
+    /// any type cannot go from one thread to another.
+    ///
+    /// Panics when the pattern is malformed or the route is there already:
+    /// that is found when the program starts.
+    pub fn route<R: Answer>(self, method: Method, pattern: str, h: fn(Context) -> R + Send + Sync) -> Router {
+        let run: Handler = |c: Context, map| {
+            let at = Place { id: c.id, method: method.as_str(), route: c.route };
+            h(c).settle(at, map)
+        };
+        self.add(Route { method: method, pattern: pattern, segs: parse(pattern), around: List::<Middleware>::new().freeze(), run: run });
+        self
+    }
+
+    fn add(self, r: Route) {
+        for o in self.routes {
+            if o.method == r.method && same(o.segs, r.segs) { panic(f"the route {r.method} {r.pattern} is there already, as {o.pattern}"); }
+        }
+        self.routes.push(r);
+    }
+
+    /// `route` for GET; it answers HEAD too.
+    pub fn get<R: Answer>(self, pattern: str, h: fn(Context) -> R + Send + Sync) -> Router { self.route(Method::GET, pattern, h) }
+
+    /// `route` for POST.
+    pub fn post<R: Answer>(self, pattern: str, h: fn(Context) -> R + Send + Sync) -> Router { self.route(Method::POST, pattern, h) }
+
+    /// `route` for PUT.
+    pub fn put<R: Answer>(self, pattern: str, h: fn(Context) -> R + Send + Sync) -> Router { self.route(Method::PUT, pattern, h) }
+
+    /// `route` for PATCH.
+    pub fn patch<R: Answer>(self, pattern: str, h: fn(Context) -> R + Send + Sync) -> Router { self.route(Method::PATCH, pattern, h) }
+
+    /// `route` for DELETE.
+    pub fn delete<R: Answer>(self, pattern: str, h: fn(Context) -> R + Send + Sync) -> Router { self.route(Method::DELETE, pattern, h) }
+
+    /// Put `m` around every route of this router, inside the middleware
+    /// added before it. It also sees requests that match no route.
+    pub fn with(self, m: Middleware) -> Router {
+        self.mids.push(m);
+        self
+    }
+
+    /// Add every route of `r` under `prefix`. Its middleware goes around
+    /// its own routes only; its other settings are not taken over.
+    ///
+    /// ```nabi
+    /// use router::{Context, Response, Router};
+    /// let admin = Router::new().get("/stats", async |c: Context| Response::text("42"));
+    /// let app = Router::new().nest("/admin", admin);
+    /// assert(task::block_on(router::Tester::new(app).get("/admin/stats")).text() == "42");
+    /// ```
+    pub fn nest(self, prefix: str, r: Router) -> Router {
+        let p = prefix.trim_end_matches("/");
+        for x in r.routes {
+            let pattern = p + x.pattern;
+            let around: List<Middleware> = r.mids.iter().collect::<List<Middleware>>();
+            for m in x.around { around.push(m); }
+            self.add(Route { method: x.method, pattern: pattern, segs: parse(pattern), around: around.freeze(), run: x.run });
+        }
+        self
+    }
+
+    /// Serve the files under the directory `dir` at `prefix`. Nothing
+    /// outside `dir` can be reached: `..` is refused, symbolic links are
+    /// not followed, and names that start with a dot are not there.
+    /// Throws when `dir` cannot be opened.
+    ///
+    /// ```nabi norun
+    /// let app = try! router::Router::new().files("/static", "public");
+    /// ```
+    pub fn files(self, prefix: str, dir: str) throws (IoError) -> Router {
+        let root = try std::path::Path::new(dir).canonicalize();
+        if !root.is_dir() { throw IoError::new(core::io::IoErrorKind::NotADirectory, f"{dir}: is not a directory"); }
+        let at = root.as_str();
+        let run = async |c: Context| { try await files::serve(c, at) };
+        self.route(Method::GET, prefix.trim_end_matches("/") + "/{path..}", run)
+    }
+
+    /// Turn errors of your own, or of other packages, into answers. What
+    /// `f` gives `none` for is logged and answered with a plain 500; the
+    /// client never sees its text.
+    ///
+    /// ```nabi
+    /// use router::{Context, Response, Router};
+    ///
+    /// #[derive(Debug, Error)]
+    /// #[display("out of stock")]
+    /// struct OutOfStock;
+    ///
+    /// async fn buy(c: Context) throws (OutOfStock) -> Response { throw OutOfStock; }
+    ///
+    /// let app = Router::new().post("/buy", buy).on_error(|e| if e is OutOfStock { router::fail(409, "sold out") } else { none });
+    /// assert(task::block_on(router::Tester::new(app).post_json("/buy", json::Value::Null)).status == 409);
+    /// ```
+    pub fn on_error(self, f: ErrorMap) -> Router {
+        self.map = f;
+        self
+    }
+
+    /// The largest body that `Context::bytes`, `text`, `json` and `form`
+    /// read; larger ones are a 413.
+    pub fn max_body(self, bytes: usize) -> Router {
+        self.max = bytes;
+        self
+    }
+
+    /// Take a request's id from its `x-request-id` header when it has a
+    /// sound one. Only behind a proxy that sets it: clients could else
+    /// choose what is in your logs.
+    pub fn trust_request_id(self) -> Router {
+        self.trust = true;
+        self
+    }
+
+    /// Put it together: an `App` can be shared by tasks and served.
+    pub fn build(self) -> App {
+        let rs = self.routes.iter().collect::<List<Route>>();
+        // The most exact first.
+        rs.sort_by(|a, b| exactness(a.segs).cmp(exactness(b.segs)));
+        App { routes: rs.freeze(), mids: self.mids.iter().collect::<List<Middleware>>().freeze(), map: self.map, max: self.max, trust: self.trust }
+    }
+}
+
+/// `/a/{b}/{c..}` as segments. Panics when it is malformed.
+fn parse(pattern: str) -> FrozenList<Seg> {
+    let bad = |why: str| panic(f"the route pattern `{pattern}` {why}");
+    if !pattern.starts_with("/") { bad("must start with `/`"); }
+    if pattern.contains("?") || pattern.contains("#") { bad("is a path: read the query with `c.query`"); }
+    let out: List<Seg> = List::new();
+    let names: List<str> = List::new();
+    let parts = pattern[1:].split("/").to_list();
+    for (i, p) in parts.iter().enumerate() {
+        if !p.contains("{") && !p.contains("}") {
+            out.push(Seg::Lit(p));
+            continue;
+        }
+        let name = p.strip_prefix("{")?.strip_suffix("}") ?? bad("has braces inside a part: a parameter takes the whole of it, as in `/users/{id}/edit`");
+        let rest = name.ends_with("..");
+        if rest { name = name[0:name.len() - 2]; }
+        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') { bad("has a parameter without a plain name: use letters, digits and `_`, as in `/users/{id}`"); }
+        if name in names { bad(f"has `{{{name}}}` twice"); }
+        if rest && i + 1 != parts.len() { bad(f"goes on after `{{{name}..}}`, which takes all the rest"); }
+        names.push(name);
+        out.push(if rest { Seg::Rest(name) } else { Seg::Param(name) });
+    }
+    out.freeze()
+}
+
+/// Sorts literal parts before parameters, and those before a rest.
+fn exactness(s: FrozenList<Seg>) -> str {
+    s.iter().map(|x| match x {
+        Seg::Lit(_) => "0",
+        Seg::Param(_) => "1",
+        Seg::Rest(_) => "2",
+    }).collect::<List<str>>().join("")
+}
+
+/// Whether two patterns match the same paths.
+fn same(a: FrozenList<Seg>, b: FrozenList<Seg>) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0..a.len() {
+        let eq = match (a[i], b[i]) {
+            (Seg::Lit(x), Seg::Lit(y)) => x == y,
+            (Seg::Param(_), Seg::Param(_)) => true,
+            (Seg::Rest(_), Seg::Rest(_)) => true,
+            _ => false,
+        };
+        if !eq { return false; }
+    }
+    true
+}
+
+/// The parameters of `parts` under `segs`; `none` when it does not match.
+fn matched(segs: FrozenList<Seg>, parts: List<str>) -> List<(str, str)> | none {
+    let out: List<(str, str)> = List::new();
+    for (i, s) in segs.iter().enumerate() {
+        if i >= parts.len() { return none; }
+        match s {
+            Seg::Lit(x) => if parts[i] != x { return none; },
+            // An empty part is no value.
+            Seg::Param(n) => if parts[i].is_empty() { return none; } else { out.push((n, parts[i])); },
+            Seg::Rest(n) => {
+                out.push((n, parts[i:].join("/")));
+                return out;
+            },
+        }
+    }
+    if segs.len() == parts.len() { out } else { none }
+}
+
+/// A finished router. Copies share it.
+pub struct App {
+    routes: FrozenList<Route>;
+    mids: FrozenList<Middleware>;
+    map: ErrorMap | none;
+    max: usize;
+    trust: bool;
+}
+
+/// What a request met.
+enum Hit {
+    Route(usize, List<(str, str)>),
+    /// The path is there, for these methods.
+    Methods(List<str>),
+    Nothing,
+    BadPath,
+}
+
+/// The rest of the way: middleware, then the handler.
+pub struct Next {
+    app: App;
+    /// The route, or the answer when there is none.
+    to: usize | Failure;
+    allow: str;
+    i: usize;
+}
+
+impl Next {
+    /// Pass the request on and wait for the answer.
+    pub fn run(self, c: Context) -> AsyncFuture<Response> { step(self, c) }
+}
+
+async fn step(n: Next, c: Context) -> Response {
+    let on = Next { app: n.app, to: n.to, allow: n.allow, i: n.i + 1 };
+    let outer = n.app.mids.len();
+    if n.i < outer {
+        let m = n.app.mids[n.i];
+        return await m(c, on);
+    }
+    match n.to {
+        r: usize => {
+            let route = n.app.routes[r];
+            if n.i - outer < route.around.len() {
+                let m = route.around[n.i - outer];
+                return await m(c, on);
+            }
+            let run = route.run;
+            await run(c, n.app.map)
+        },
+        f: Failure => {
+            let r = if f.status == 204 { Response::new(StatusCode::NO_CONTENT) } else { f.response(c.id) };
+            if !n.allow.is_empty() { r.headers.insert("allow", n.allow); }
+            r
+        },
+    }
+}
+
+impl App {
+    fn find(self, method: Method, path: str) -> Hit {
+        if !path.starts_with("/") { return Hit::Nothing; }
+        let parts: List<str> = List::new();
+        for p in path[1:].split("/") {
+            // Decoded once, after the split: an escaped `/` stays in its part.
+            parts.push(try http::percent_decode(p) catch _ { return Hit::BadPath; });
+        }
+        let head = method == Method::HEAD;
+        let allow: List<str> = List::new();
+        for (i, r) in self.routes.iter().enumerate() {
+            let ps = matched(r.segs, parts) ?? { continue; };
+            if r.method == method || head && r.method == Method::GET { return Hit::Route(i, ps); }
+            let name = r.method.as_str();
+            if name !in allow { allow.push(name); }
+        }
+        if allow.is_empty() { return Hit::Nothing; }
+        if "GET" in allow { allow.push("HEAD"); }
+        allow.push("OPTIONS");
+        Hit::Methods(allow)
+    }
+
+    /// Answer `req`: middleware, handler, errors and all, with no socket.
+    /// `Tester` is more convenient for tests.
+    pub async fn handle(self, req: Request) -> Response {
+        let given = req.headers.get("x-request-id") ?? "";
+        let id = if self.trust && sound(given) { given } else { core::encoding::hex::encode(std::random::bytes(8)) };
+        let allow = "";
+        let route = "";
+        let params: List<(str, str)> = List::new();
+        let to: usize | Failure = match self.find(req.method, req.uri.path) {
+            Hit::Route(i, ps) => {
+                route = self.routes[i].pattern;
+                params = ps;
+                i
+            },
+            Hit::Methods(l) => {
+                allow = l.join(", ");
+                if req.method == Method::OPTIONS { fail(204, "") } else { fail(405, f"{req.method} is not for this path; it takes {allow}") }
+            },
+            Hit::Nothing => fail(404, "there is nothing here"),
+            Hit::BadPath => fail(400, "the path has a malformed escape"),
+        };
+        let c = Context {
+            request: req,
+            route: route,
+            id: id,
+            session: Session::absent(),
+            #[cfg(feature = "trace")]
+            span: none,
+            params: params,
+            max_body: self.max,
+        };
+        let r = await step(Next { app: self, to: to, allow: allow, i: 0 }, c);
+        r.headers.insert("x-request-id", id);
+        r
+    }
+}
+
+/// An id that can go into a log and a header as it is.
+fn sound(id: str) -> bool { 0 < id.len() <= 128 && id.as_bytes().iter().all(|b| b'a' <= b <= b'z' || b'A' <= b <= b'Z' || b'0' <= b <= b'9' || b == b'-' || b == b'_' || b == b'.') }

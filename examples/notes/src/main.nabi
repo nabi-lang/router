@@ -1,0 +1,108 @@
+//! Notes in PostgreSQL behind a small web API.
+//!
+//!     DATABASE_URL='postgres://app@localhost/app?sslmode=disable' \
+//!     SESSION_KEY=$(openssl rand -hex 32) nabi run
+
+use log::kv;
+use postgres::{Pool, PostgresError, ToSql};
+use router::{Context, Failure, Response, Router, SessionConfig, fail};
+use std::env;
+use std::time::SystemTime;
+
+const SCHEMA: str = "
+    CREATE TABLE IF NOT EXISTS notes(
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        owner text NOT NULL,
+        title text NOT NULL CHECK (title <> ''),
+        tags text[] NOT NULL DEFAULT '{}',
+        made timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (owner, title)
+    )";
+
+#[derive(postgres::Sql)]
+struct Note { id: i64; title: str; tags: List<str>; made: SystemTime; }
+
+/// A note as the API shows it.
+#[derive(json::Json)]
+struct Shown { id: i64; title: str; tags: List<str>; made: str; }
+
+#[derive(json::Json)]
+struct NewNote { title: str; tags: List<str> = []; }
+
+fn show(n: Note) -> Shown { Shown { id: n.id, title: n.title, tags: n.tags, made: log::rfc3339(n.made) } }
+
+/// Who is logged in; a 401 when nobody is.
+fn owner(c: Context) throws (Failure) -> str { c.session.get("user") ?? { throw fail(401, "log in first: POST /login"); } }
+
+/// Notes, newest first; `?tag=` keeps those with a tag.
+async fn list(c: Context, db: Pool) throws (Failure | PostgresError) -> Response {
+    let who = try owner(c);
+    let tag = try c.query::<str>("tag");
+    let span = c.start("db.query", [kv("db.system.name", "postgresql")]);
+    let notes = try await db.query_as::<Note>("SELECT id, title, tags, made FROM notes
+        WHERE owner = $1 AND ($2::text IS NULL OR $2 = ANY(tags)) ORDER BY id DESC LIMIT 100", [who, tag.to_sql()]);
+    span.set("db.response.returned_rows", notes.len());
+    router::json(notes.map(show).to_list())
+}
+
+async fn add(c: Context, db: Pool) throws (Failure | PostgresError) -> Response {
+    let who = try owner(c);
+    let n: NewNote = try await c.json();
+    let span = c.start("db.insert", [kv("db.system.name", "postgresql")]);
+    let made = try await db.query_row("INSERT INTO notes(owner, title, tags) VALUES ($1, $2, $3) RETURNING *", [who, n.title, n.tags.to_sql()]);
+    span.end();
+    router::json(show(try made.to::<Note>()), status: 201)
+}
+
+async fn one(c: Context, db: Pool) throws (Failure | PostgresError) -> Response {
+    let (who, id) = (try owner(c), try c.param::<i64>("id"));
+    let r = try await db.query_opt("SELECT * FROM notes WHERE id = $1 AND owner = $2", [id, who]);
+    router::json(show(try (r ?? { throw fail(404, "no such note"); }).to::<Note>()))
+}
+
+async fn remove(c: Context, db: Pool) throws (Failure | PostgresError) -> Response {
+    let (who, id) = (try owner(c), try c.param::<i64>("id"));
+    if try await db.execute("DELETE FROM notes WHERE id = $1 AND owner = $2", [id, who]) == 0 { throw fail(404, "no such note"); }
+    router::no_content()
+}
+
+/// A stand-in: a real one checks a password against its `argon2` hash.
+async fn login(c: Context) throws (Failure) -> Response {
+    let name: str = try (try await c.form()).get("user");
+    if name.is_empty() { throw fail(400, "`user` is empty"); }
+    try c.session.clear();
+    try c.session.set("user", name);
+    router::no_content()
+}
+
+fn refused(e: any) -> Failure | none {
+    if e is PostgresError {
+        if e.is_unique_violation() { return fail(409, "a note with this title is there already"); }
+        if e.kind() == postgres::ErrorKind::Constraint { return fail(400, "the title is empty"); }
+        if e.kind() == postgres::ErrorKind::Timeout { return fail(503, "the database is busy: try again"); }
+    }
+    none
+}
+
+async fn main() throws {
+    log::init();
+    trace::install(trace::Tracer::new("notes").exporter(trace::Console::stdout()));
+    let db = try Pool::new(try env::var("DATABASE_URL"), postgres::PoolOptions { max: 8 });
+    try await db.execute_batch(SCHEMA);
+    let key = try env::var("SESSION_KEY");
+    let app = try Router::new()
+        .with(router::tracing())
+        .with(router::timeout(Duration::secs(10)))
+        // Plain HTTP, for trying it out on this machine.
+        .with(router::sessions(SessionConfig { keys: [key], allow_plain_http: true }))
+        .post("/login", login)
+        .get("/notes", |c: Context| list(c, db))
+        .post("/notes", |c: Context| add(c, db))
+        .get("/notes/{id}", |c: Context| one(c, db))
+        .delete("/notes/{id}", |c: Context| remove(c, db))
+        .files("/static", "public")
+        .on_error(refused);
+    try await app.serve(try? env::var("ADDRESS") ?? "127.0.0.1:8080");
+    db.close();
+    await trace::shutdown();
+}

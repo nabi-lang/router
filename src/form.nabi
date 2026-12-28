@@ -1,0 +1,38 @@
+//! `Form`: the fields of a query or an HTML form.
+
+use pkg::{Failure, fail};
+use core::str::FromStr;
+
+/// Fields by name, decoded. A name may repeat.
+///
+/// ```nabi
+/// let f = router::Form::parse("name=ada+l&age=36&tag=a&tag=b");
+/// assert(try! f.get::<str>("name") == "ada l" && try! f.get::<u8>("age") == 36);
+/// assert(f.all("tag") == ["a", "b"] && (try! f.opt::<i64>("page")) is none);
+/// ```
+#[derive(Clone, Debug)]
+pub struct Form {
+    fields: List<(str, str)>;
+}
+
+impl Form {
+    /// Read `a=1&b=2`, as browsers write it.
+    pub fn parse(s: str) -> Form { Form { fields: http::form_decode(s) } }
+
+    /// Field `name` as a `T`: any type that parses from text. A field that
+    /// is missing or does not parse is a 400.
+    pub fn get<T: FromStr>(self, name: str) throws (Failure) -> T { try self.opt::<T>(name) ?? { throw fail(400, f"the field `{name}` is missing"); } }
+
+    /// Field `name` as a `T`, or `none` when it is not there. One that
+    /// does not parse is a 400.
+    pub fn opt<T: FromStr>(self, name: str) throws (Failure) -> T | none {
+        let s = self.fields.iter().find(|f| f.0 == name)?.1 ?? { return none; };
+        try s.parse::<T>() catch _ { throw fail(400, f"the field `{name}` cannot be read"); }
+    }
+
+    /// Every value of field `name`, in order.
+    pub fn all(self, name: str) -> List<str> { self.fields.iter().filter(|f| f.0 == name).map(|f| f.1).collect::<List<str>>() }
+
+    /// Every `(name, value)`, in order.
+    pub fn fields(self) -> List<(str, str)> { self.fields }
+}

@@ -1,0 +1,56 @@
+use pkg::{Context, Response, Router};
+
+#[test]
+fn over_a_socket() {
+    task::block_on(async {
+        let app = Router::new()
+            .get("/slow", async |c: Context| { await task::sleep(Duration::ms(300)); Response::text("done") })
+            .post("/len", async |c: Context| Response::text(f"{(try await c.bytes()).len()}"));
+        let s = try! app.build().server("127.0.0.1:0");
+        let at = f"http://{try! s.local_addr()}";
+        let run = task::spawn(async { try! await s.run(); 0 });
+        let c = http::Client::new();
+        let q = (try! http::Request::post(at + "/len")).with_body(http::Body::from_str("x".repeat(500000)));
+        let r = try! await c.send(q);
+        assert(try! await r.body.text() == "500000" && r.headers.contains("x-request-id"));
+        let q = (try! http::Request::post(at + "/len")).with_body(http::Body::from_str("x".repeat(2000000)));
+        assert((try await c.send(q) catch _ { Response::text("").with_status(http::StatusCode::CONTENT_TOO_LARGE) }).status.as_u16() == 413);
+        // A request under way is finished; then nobody answers.
+        let slow = task::spawn(async { try! await (try! await http::get(at + "/slow")).body.text() });
+        await task::sleep(Duration::ms(100));
+        await s.shutdown();
+        assert_eq(await slow, "done");
+        _ = await run;
+        assert((try? await http::get(at + "/slow")) is none);
+    });
+}
+
+#[test]
+#[cfg(target_family = "unix")]
+fn stops_on_sigterm() {
+    task::block_on(async {
+        let done = Atomic::new(false);
+        let app = Router::new().get("/", async |c: Context| Response::text("hi"));
+        let port = {
+            let l = try! std::net::tcp_listen("127.0.0.1:0");
+            let p = (try! l.local_addr()).port();
+            try! l.close();
+            p
+        };
+        let run = task::spawn(async { try! await app.serve(f"127.0.0.1:{port}"); done.store(true); 0 });
+        let up = false;
+        for _ in 0..100 {
+            if (try? await http::get(f"http://127.0.0.1:{port}/")) is Response { up = true; break; }
+            await task::sleep(Duration::ms(20));
+        }
+        assert(up && !done.load());
+        try! std::process::raise(std::process::Signal::Terminate);
+        _ = try! await task::timeout(Duration::secs(5), run);
+        assert(done.load());
+        // An address that is taken is an error, not a wait.
+        let l = try! std::net::tcp_listen("127.0.0.1:0");
+        let e = try? await Router::new().serve(f"{try! l.local_addr()}");
+        assert(e is none);
+        try! l.close();
+    });
+}

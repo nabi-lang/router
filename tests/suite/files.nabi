@@ -1,0 +1,67 @@
+use pkg::{Method, Reply, Router, Tester};
+use std::fs;
+use std::fs::TempDir;
+
+fn site() -> (TempDir, Router) {
+    let d = try! TempDir::new("router-files");
+    let at = [ref d] |p: str| d.join(p);
+    try! fs::create_dir_all(at("pub/sub"));
+    try! fs::create_dir_all(at("pub/.git"));
+    try! fs::write(at("pub/a.txt"), "hello");
+    try! fs::write(at("pub/a b.html"), "<p>");
+    try! fs::write(at("pub/sub/index.html"), "index");
+    try! fs::write(at("pub/.env"), "hush");
+    try! fs::write(at("pub/.git/config"), "hush");
+    try! fs::write(at("secret.txt"), "hush");
+    let big: List<u8> = List::new();
+    for i in 0..1000000 { big.push((i % 251) as u8); }
+    try! fs::write(at("pub/big.bin"), big);
+    let r = try! Router::new().files("/static", at("pub").as_str());
+    (d, r)
+}
+
+fn get(r: Router, path: str, name: str = "x-none", value: str = "") -> Reply {
+    let t = Tester::new(r);
+    let q = t.request(Method::GET, "/").header(name, value);
+    // As it is, even where a client of ours would refuse to send it.
+    q.uri.path = path;
+    task::block_on(t.send(q))
+}
+
+#[test]
+fn serves() {
+    let (_d, r) = site();
+    let a = get(r, "/static/a.txt");
+    assert(a.status == 200 && a.text() == "hello" && a.header("content-type") == "text/plain; charset=utf-8" && a.header("x-content-type-options") == "nosniff");
+    assert(get(r, "/static/a%20b.html").text() == "<p>" && get(r, "/static/sub/").text() == "index");
+    let b = get(r, "/static/big.bin");
+    assert(b.body.len() == 1000000 && b.body[999999] == (999999 % 251) as u8 && b.body[262144] == (262144 % 251) as u8);
+    let tag = a.header("etag") ?? "";
+    let day = a.header("last-modified") ?? "";
+    for (n, v) in [("if-none-match", tag), ("if-none-match", "\"x\", " + tag), ("if-none-match", tag[2:]), ("if-none-match", "*"), ("if-modified-since", day)] {
+        let r = get(r, "/static/a.txt", n, v);
+        assert(r.status == 304 && r.body.is_empty() && r.header("etag") == tag, v);
+    }
+    for (n, v) in [("if-none-match", "\"x\""), ("if-modified-since", "Thu, 01 Jan 1970 00:00:00 GMT"), ("if-modified-since", "x")] { assert(get(r, "/static/a.txt", n, v).status == 200, v); }
+}
+
+#[test]
+fn nothing_outside() {
+    let (d, r) = site();
+    for p in ["../secret.txt", "%2e%2e/secret.txt", "..%2fsecret.txt", "sub/../../secret.txt", "sub/%2e%2e/%2e%2e/secret.txt", "%2e%2e%2fsecret.txt", "..\\secret.txt", "..%5csecret.txt", "%252e%252e/secret.txt", ".env", ".git/config", "./a.txt", "sub//index.html", "/etc/passwd", "%2fetc%2fpasswd", "C:/x", "a.txt%00.html", "a.txt/", "sub", "nope", "a.txt.", "a.txt%20", d.join("secret.txt").as_str()] {
+        let x = get(r, "/static/" + p);
+        assert(x.status == 404 && !x.text().contains("hush"), f"{p}: {x.status} {x.text()}");
+    }
+}
+
+#[test]
+#[cfg(target_family = "unix")]
+fn no_links_no_pipes() {
+    let (d, r) = site();
+    try! fs::symlink(d.join("secret.txt"), d.join("pub/link.txt"));
+    try! fs::symlink(d.path(), d.join("pub/up"));
+    try! fs::symlink(d.join("pub/a.txt"), d.join("pub/inside.txt"));
+    _ = try! std::process::Command::new("mkfifo").arg(d.join("pub/pipe").as_str()).status();
+    for p in ["link.txt", "up/secret.txt", "up/pub/a.txt", "inside.txt", "pipe"] { assert(get(r, "/static/" + p).status == 404, p); }
+    assert((try? Router::new().files("/s", d.join("nope").as_str())) is none && (try? Router::new().files("/s", d.join("secret.txt").as_str())) is none);
+}

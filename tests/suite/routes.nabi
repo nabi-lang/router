@@ -1,0 +1,96 @@
+use sup::get;
+use pkg::{Context, Failure, Method, Next, Response, Router, Tester};
+
+/// Answers with the route it is for and its parameters.
+fn say(names: ...str) -> fn(Context) -> core::future::TryAsyncFuture<Response, Failure> + Send + Sync {
+    let ns = names.to_list().freeze();
+    async |c: Context| {
+        let vals: List<str> = List::new();
+        for n in ns { vals.push(try c.param::<str>(n)); }
+        Response::text(f"{c.route} {vals:?}")
+    }
+}
+
+fn app() -> Router {
+    Router::new()
+        .get("/", say())
+        .get("/users/{id}", say("id"))
+        .get("/users/new", say())
+        .get("/users/{id}/posts/{post}", say("id", "post"))
+        .get("/docs/{rest..}", say("rest"))
+        .get("/docs/index", say())
+        .post("/users", say())
+        .get("/slash/", say())
+}
+
+#[test]
+fn the_most_exact_wins() {
+    let kinds = [
+        ("/", "/ []"),
+        ("/users/7", "/users/{id} [\"7\"]"),
+        ("/users/new", "/users/new []"),
+        ("/users/new/posts/1", "/users/{id}/posts/{post} [\"new\", \"1\"]"),
+        ("/docs/a/b", "/docs/{rest..} [\"a/b\"]"),
+        ("/docs/index", "/docs/index []"),
+        ("/docs/", "/docs/{rest..} [\"\"]"),
+        ("/slash/", "/slash/ []"),
+        // Decoded once, and an escaped slash stays in its part.
+        ("/users/a%2Fb%2520", "/users/{id} [\"a/b%20\"]"),
+        ("/users/%C3%A9", "/users/{id} [\"\u{e9}\"]"),
+        ("/users/7?x=/users/new", "/users/{id} [\"7\"]"),
+    ];
+    for (path, want) in kinds { assert_eq(get(app(), path).text(), want); }
+    for path in ["/nope", "/users/", "/users", "/users/7/", "/slash", "//", "/docs", "/USERS/7"] {
+        let r = get(app(), path);
+        assert(r.status == 404 || path == "/users" && r.status == 405, f"{path}: {r.status}");
+    }
+    assert(get(app(), "/users/%ff").status == 400);
+}
+
+#[test]
+fn methods() {
+    let t = Tester::new(app());
+    task::block_on(async {
+        let r = await t.get("/users");
+        assert(r.status == 405 && r.header("allow") == "POST, OPTIONS");
+        let r = await t.send(t.request(Method::OPTIONS, "/users/7"));
+        assert(r.status == 204 && r.header("allow") == "GET, HEAD, OPTIONS" && r.body.is_empty());
+        assert((await t.send(t.request(Method::HEAD, "/users/7"))).status == 200);
+        assert((await t.send(t.request(Method::HEAD, "/nope"))).status == 404);
+        assert((await t.send(t.request(Method::OPTIONS, "/nope"))).status == 404);
+    });
+}
+
+#[test]
+fn nested_middleware_order() {
+    let mark = |n: str| async |c: Context, next: Next| {
+        let r = await next.run(c);
+        r.headers.append("x-seen", n);
+        r
+    };
+    let inner = Router::new().with(mark("inner")).get("/a", say()).get("/{x}/b", say("x"));
+    let app = Router::new().with(mark("one")).with(mark("two")).nest("/in/", inner).get("/out", say());
+    let t = Tester::new(app);
+    task::block_on(async {
+        assert_eq((await t.get("/in/a")).headers.get_all("x-seen"), ["inner", "two", "one"]);
+        assert_eq((await t.get("/in/1/b")).text(), "/in/{x}/b [\"1\"]");
+        assert_eq((await t.get("/out")).headers.get_all("x-seen"), ["two", "one"]);
+        // Requests that meet no route go through the router's own.
+        assert_eq((await t.get("/nope")).headers.get_all("x-seen"), ["two", "one"]);
+    });
+}
+
+#[test]
+fn request_ids() {
+    let t = Tester::new(Router::new().get("/", async |c: Context| Response::text(c.id)));
+    let given = |t: Tester, id: str| {
+        let r = task::block_on(t.send(t.request(Method::GET, "/").header("x-request-id", id)));
+        assert_eq(r.text(), r.header("x-request-id") ?? "");
+        r.text()
+    };
+    let a = given(t, "mine");
+    assert(a != "mine" && a.len() == 16 && a != given(t, "mine"));
+    let t = Tester::new(Router::new().trust_request_id().get("/", async |c: Context| Response::text(c.id)));
+    assert_eq(given(t, "mine-1.2_3"), "mine-1.2_3");
+    for bad in ["a b", "", "x".repeat(129), "a\"b", "a\tb"] { assert_eq(given(t, bad).len(), 16); }
+}

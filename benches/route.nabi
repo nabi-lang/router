@@ -1,0 +1,43 @@
+// A request through the router with no socket: finding its route, and the
+// way through middleware.
+
+use pkg::{App, Context, Failure, Next, Response, Router};
+use core::bench::Bench;
+use core::hint::black_box;
+use http::{Method, Request, Uri};
+
+async fn user(c: Context) throws (Failure) -> Response { Response::text(f"{try c.param::<i64>("id")}") }
+async fn pass(c: Context, next: Next) -> Response { await next.run(c) }
+
+fn api(r: Router) -> App {
+    for x in ["users", "orders", "items", "carts", "invoices", "events", "teams", "keys", "hooks", "jobs"] {
+        r.get(f"/v1/{x}", async |c: Context| Response::text("list"))
+            .post(f"/v1/{x}", async |c: Context| Response::text("made"))
+            .get(f"/v1/{x}/{{id}}", user)
+            .delete(f"/v1/{x}/{{id}}", user);
+    }
+    r.build()
+}
+
+fn call(a: App, path: str) -> u16 {
+    let u = try Uri::parse(path) catch e { panic(f"{e}"); };
+    task::block_on(a.handle(Request::new(Method::GET, u))).status.as_u16()
+}
+
+#[bench]
+fn forty_routes(b: Bench) {
+    let a = api(Router::new());
+    b.iter(|| black_box(call(a, "/v1/jobs/7")));
+}
+
+#[bench]
+fn not_found(b: Bench) {
+    let a = api(Router::new());
+    b.iter(|| black_box(call(a, "/v2/jobs/7")));
+}
+
+#[bench]
+fn three_middlewares(b: Bench) {
+    let a = api(Router::new().with(pass).with(pass).with(pass));
+    b.iter(|| black_box(call(a, "/v1/jobs/7")));
+}

@@ -1,0 +1,35 @@
+//! Web services on the `http` package: routes with typed parameters,
+//! forms, JSON bodies and answers, middleware, errors as answers, static
+//! files, signed-cookie sessions, CORS, limits, request ids, graceful
+//! shutdown, and tests without a socket.
+//!
+//! A `Router` holds the routes; a handler is an `async fn` from a
+//! `Context` to a `Response`; `Router::serve` runs it, and `Tester`
+//! calls it from a test.
+
+pub mod app;
+pub mod context;
+pub mod failure;
+pub mod form;
+pub mod middleware;
+pub mod reply;
+pub mod serve;
+pub mod session;
+pub mod tester;
+#[cfg(feature = "trace")]
+pub mod tracing;
+
+mod files;
+
+pub use app::{Answer, App, ErrorMap, Middleware, Next, Router};
+pub use context::Context;
+pub use failure::{Failure, fail};
+pub use form::Form;
+pub use http::{Method, Request, Response, StatusCode};
+pub use middleware::{Cors, cors, timeout};
+pub use reply::{escape, html, json, no_content, redirect};
+pub use serve::ServeOptions;
+pub use session::{SameSite, Session, SessionConfig, sessions};
+pub use tester::{Reply, Tester};
+#[cfg(feature = "trace")]
+pub use tracing::tracing;

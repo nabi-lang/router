@@ -1,0 +1,105 @@
+use pkg::{Context, Method, Reply, Response, Router, SessionConfig, Tester, no_content, sessions};
+use core::encoding::{base64, hex};
+
+fn key() -> str { hex::encode(std::random::bytes(32)) }
+
+fn app(keys: List<str>, name: str = "session", max_age: Duration = Duration::hours(1)) -> Router {
+    let s = try sessions(SessionConfig { keys: keys, name: name, max_age: max_age }) catch e { panic(f"{e}"); };
+    Router::new().with(s)
+        .post("/set", async |c: Context| {
+            for (k, v) in (try await c.form()).fields() { try c.session.set(k, v); }
+            no_content()
+        })
+        .post("/clear", async |c: Context| { try c.session.clear(); no_content() })
+        .get("/get", async |c: Context| Response::text(c.session.get("user") ?? "-"))
+}
+
+/// GET /get with a cookie of our own.
+fn with(r: Router, cookie: str) -> Reply {
+    let t = Tester::new(r);
+    task::block_on(t.send(t.request(Method::GET, "/get").header("cookie", cookie)))
+}
+
+fn cookie_of(r: Reply) -> str { (r.header("set-cookie") ?? "").split(";").next() ?? "" }
+
+fn login(r: Router, user: str) -> Reply { task::block_on(Tester::new(r).post_form("/set", [("user", user)])) }
+
+#[test]
+fn remembers() {
+    let ks = [key()];
+    let t = Tester::new(app(ks));
+    task::block_on(async {
+        let r = await t.get("/get");
+        assert(r.text() == "-" && r.header("set-cookie") is none);
+        let r = await t.post_form("/set", [("user", "ada; \"x\"\n\u{e9}"), ("b", "")]);
+        let h = r.header("set-cookie") ?? "";
+        for part in ["__Host-session=", "; Max-Age=3600", "; Path=/", "; Secure", "; HttpOnly", "; SameSite=Lax"] { assert(h.contains(part), h); }
+        assert(!h.contains("Domain") && r.header("cache-control") == "no-store");
+        assert_eq((await t.get("/get")).text(), "ada; \"x\"\n\u{e9}");
+        // Nothing changed, nothing sent.
+        assert((await t.get("/get")).header("set-cookie") is none);
+        let r = await t.post_form("/clear", []);
+        assert((r.header("set-cookie") ?? "").contains("Max-Age=0"));
+        assert_eq((await t.get("/get")).text(), "-");
+    });
+}
+
+#[test]
+fn forged_cookies() {
+    let ks = [key()];
+    let good = cookie_of(login(app(ks), "ada"));
+    assert_eq(with(app(ks), good).text(), "ada");
+    let (name, v) = good.split_once("=") ?? panic("no cookie");
+    let (body, sig) = v.split_once(".") ?? panic("no signature");
+    let other = base64::encode("{\"e\":99999999999,\"v\":{\"user\":\"root\"}}", base64::URL_SAFE_NO_PAD);
+    for bad in ["", ".", v + "A", body, body + ".", f"{other}.{sig}", f"{body}.{sig[1:]}", f".{sig}", f"{body}.{sig}.{sig}", f"{body}A.{sig}", "x".repeat(5000), f"{sig}.{body}", f"{body}.***"] {
+        assert_eq(with(app(ks), f"{name}={bad}").text(), "-");
+    }
+    // Another key, and another cookie of the same service.
+    assert_eq(with(app([key()]), good).text(), "-");
+    assert_eq(with(app(ks, "other"), f"__Host-other={v}").text(), "-");
+}
+
+#[test]
+fn keys_can_be_replaced() {
+    let (old, new) = (key(), key());
+    let c = cookie_of(login(app([old]), "ada"));
+    assert_eq(with(app([new, old]), c).text(), "ada");
+    assert_eq(with(app([new]), c).text(), "-");
+    // What is written now has the new key.
+    let c = cookie_of(login(app([new, old]), "ada"));
+    assert_eq(with(app([new]), c).text(), "ada");
+}
+
+#[test]
+fn expiry() {
+    let ks = [key()];
+    let c = cookie_of(login(app(ks, max_age: Duration::secs(1)), "ada"));
+    std::thread::sleep(Duration::ms(2100));
+    // The browser may keep it; we do not take it.
+    assert_eq(with(app(ks), c).text(), "-");
+    // Used again after half its time, it is given a new life.
+    let c = cookie_of(login(app(ks, max_age: Duration::secs(100)), "ada"));
+    let r = with(app(ks, max_age: Duration::hours(1)), c);
+    assert(r.text() == "ada" && (r.header("set-cookie") ?? "").contains("Max-Age=3600"));
+}
+
+#[test]
+fn too_much() {
+    let logs = log::MemorySink::new();
+    log::set_logger(log::Logger::new().sink(logs));
+    let r = login(app([key()]), "x".repeat(4000));
+    assert(r.status == 500 && r.header("set-cookie") is none && logs.records()[0].message.contains("too large"));
+}
+
+#[test]
+fn settings() {
+    let why = |c: SessionConfig| -> str { try { _ = try sessions(c); "" } catch e { e.message() } };
+    assert(why(SessionConfig { keys: [] }).contains("openssl"));
+    let e = why(SessionConfig { keys: ["hush"] });
+    assert(e.contains("4 bytes") && !e.contains("hush"));
+    assert(why(SessionConfig { keys: [key()], name: "a b" }).contains("letters"));
+    assert(why(SessionConfig { keys: [key()], max_age: Duration::ZERO }).contains("max_age"));
+    let k = key();
+    assert(!f"{SessionConfig { keys: [k] }:?}".contains(k));
+}

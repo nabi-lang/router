@@ -1,0 +1,79 @@
+//! `Tester`: an app called without a socket.
+
+use pkg::{App, Router};
+use core::sync::Mutex;
+use http::{Body, HeaderMap, Method, Request, SetCookie, Uri};
+use json::{FromJson, JsonError, ToJson};
+
+/// An answer, read to its end.
+pub struct Reply {
+    pub status: u16;
+    pub headers: HeaderMap;
+    pub body: List<u8>;
+}
+
+impl Reply {
+    /// The body as text.
+    pub fn text(self) -> str { str::from_utf8_lossy(self.body) }
+
+    /// The JSON body as a `T`.
+    pub fn json<T: FromJson>(self) throws (JsonError) -> T { try json::from_str::<T>(self.text()) }
+
+    /// The first value of header `name`.
+    pub fn header(self, name: str) -> str | none { self.headers.get(name) }
+}
+
+/// Calls an app as a client would, routes, middleware, errors and all,
+/// without a socket. It keeps cookies, so a login carries over to the
+/// next call.
+///
+/// ```nabi
+/// use router::{Context, Response, Router, Tester};
+/// let t = Tester::new(Router::new().get("/", async |c: Context| Response::text("hi")));
+/// let r = task::block_on(t.get("/"));
+/// assert(r.status == 200 && r.text() == "hi");
+/// ```
+pub struct Tester {
+    app: App;
+    cookies: Mutex<Dict<str, str>>;
+}
+
+impl Tester {
+    pub fn new(r: Router) -> Tester { Tester { app: r.build(), cookies: Mutex::new(Dict::new()) } }
+
+    /// A request for `target`, a path with or without a query. Panics when
+    /// it is not one.
+    pub fn request(self, method: Method, target: str) -> Request {
+        let u = try Uri::parse(target) catch e { panic(f"`{target}` is not a request target: {e}"); };
+        Request::new(method, u)
+    }
+
+    pub async fn get(self, target: str) -> Reply { await self.send(self.request(Method::GET, target)) }
+
+    pub async fn delete(self, target: str) -> Reply { await self.send(self.request(Method::DELETE, target)) }
+
+    /// POST `v` as JSON.
+    pub async fn post_json<T: ToJson>(self, target: str, v: T) -> Reply {
+        let r = self.request(Method::POST, target).header("content-type", "application/json");
+        await self.send(r.with_body(Body::from_str(json::to_str(v))))
+    }
+
+    /// POST fields as an HTML form does.
+    pub async fn post_form(self, target: str, fields: List<(str, str)>) -> Reply { await self.send(self.request(Method::POST, target).form(fields)) }
+
+    /// Send a request of your own.
+    pub async fn send(self, req: Request) -> Reply {
+        let jar = using g = self.cookies.lock() { g.get().iter().map(|(k, v)| f"{k}={v}").collect::<List<str>>().join("; ") };
+        if !jar.is_empty() && !req.headers.contains("cookie") { req.headers.append("cookie", jar); }
+        let r = await self.app.handle(req);
+        for h in r.headers.get_all("set-cookie") {
+            if let c: SetCookie = SetCookie::parse(h) {
+                using g = self.cookies.lock() {
+                    if (c.max_age ?? 1) > 0 { g.get()[c.name] = c.value; } else { _ = g.get().remove(c.name); }
+                }
+            }
+        }
+        let b = try await r.body.bytes() catch e { panic(f"the answer's body failed: {e}"); };
+        Reply { status: r.status.as_u16(), headers: r.headers, body: b }
+    }
+}

@@ -1,0 +1,54 @@
+use pkg::{Context, Failure, Response, Router, Tester, fail};
+
+#[derive(Debug, Error)]
+#[display("no key {self.key}")]
+struct NotFound { key: str; }
+
+#[derive(Debug, Error)]
+#[display("disk on fire at {self.place}")]
+struct Broken { place: str; }
+
+async fn find(c: Context) throws (Failure | NotFound | Broken) -> Response {
+    match try c.param::<str>("k") {
+        "fail" => throw fail(418, "teapot"),
+        "lost" => throw NotFound { key: "secret-key" },
+        "broken" => throw Broken { place: "/var/secret" },
+        "odd" => throw fail(200, "not a failure"),
+        k => Response::text(k),
+    }
+}
+
+#[test]
+fn errors_become_answers() {
+    let logs = log::MemorySink::new();
+    log::set_logger(log::Logger::new().sink(logs));
+    let app = Router::new().get("/{k}", find).on_error(|e| if e is NotFound { fail(404, "no such thing") } else { none });
+    let t = Tester::new(app);
+    task::block_on(async {
+        assert_eq((await t.get("/x")).text(), "x");
+        let r = await t.get("/fail");
+        assert(r.status == 418 && r.header("content-type") == "application/json");
+        let v = try! json::parse(r.text());
+        assert(v.pointer("/error")?.as_str() == "teapot" && v.pointer("/status")?.as_int() == 418 && v.pointer("/request_id")?.as_str() == r.header("x-request-id"));
+        let r = await t.get("/lost");
+        assert(r.status == 404 && !r.text().contains("secret"));
+        assert(logs.is_empty());
+        // Nobody said what this one means: the log has it, the client not.
+        let r = await t.get("/broken");
+        assert(r.status == 500 && r.text().contains("internal server error") && !r.text().contains("secret"));
+        let l = logs.records();
+        assert(l.len() == 1 && f"{l[0].field("error"):?}".contains("/var/secret") && l[0].field("route") == log::Value::Str("/{k}"), f"{l:?}");
+        assert((await t.get("/odd")).status == 500);
+    });
+}
+
+#[test]
+fn mistakes_in_the_program() {
+    let t = Tester::new(Router::new()
+        .get("/a/{id}", async |c: Context| Response::text(try c.param::<str>("name")))
+        .get("/b", async |c: Context| { try c.session.set("a", "b"); Response::text("") }));
+    task::block_on(async {
+        assert((await t.get("/a/1")).status == 500);
+        assert((await t.get("/b")).status == 500);
+    });
+}

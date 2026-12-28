@@ -1,0 +1,140 @@
+//! `Context`: a request on its way through the router.
+
+use pkg::{Failure, Form, Session, fail};
+use core::str::FromStr;
+use http::{ErrorKind, HttpError, Method, Request};
+use json::FromJson;
+
+/// A request, and what the router knows about it. Handlers and
+/// middleware get one. Every method that reads something the client sent
+/// throws a `Failure` with the right status, so `try` is enough.
+///
+/// ```nabi
+/// use router::{Context, Failure, Response, Router};
+///
+/// async fn show(c: Context) throws (Failure) -> Response {
+///     let id: i64 = try c.param("id");
+///     let page = try c.query::<u32>("page") ?? 1;
+///     Response::text(f"user {id}, page {page}")
+/// }
+///
+/// let t = router::Tester::new(Router::new().get("/users/{id}", show));
+/// assert(task::block_on(t.get("/users/7?page=2")).text() == "user 7, page 2");
+/// assert(task::block_on(t.get("/users/x")).status == 400);
+/// ```
+pub struct Context {
+    /// The request as the http package gives it: method, uri, headers,
+    /// and the body for those who want to read it in parts.
+    pub request: Request;
+    /// The pattern of the route it matched (`/users/{id}`); `""` for
+    /// none. For logs and metrics, where a raw path has no end of values.
+    pub route: str;
+    /// The request's id, also in the answer's `x-request-id`.
+    pub id: str;
+    /// The client's session, with `router::sessions` set up.
+    pub session: Session;
+    /// The request's span, with `router::tracing` set up.
+    #[cfg(feature = "trace")]
+    pub span: trace::SpanContext | none;
+    pub(pkg) params: List<(str, str)>;
+    pub(pkg) max_body: usize;
+}
+
+impl Context {
+    pub fn method(self) -> Method { self.request.method }
+
+    /// The path as it was sent, with its percent-escapes.
+    pub fn path(self) -> str { self.request.uri.path }
+
+    /// The first value of header `name`.
+    pub fn header(self, name: str) -> str | none { self.request.headers.get(name) }
+
+    /// Path parameter `name` as a `T`: any type that parses from text. One
+    /// that does not parse is a 400. A name the route does not have is a
+    /// mistake in the program: a 500 that says so in the log.
+    pub fn param<T: FromStr>(self, name: str) throws (Failure) -> T {
+        let s = self.params.iter().find(|p| p.0 == name)?.1 ?? {
+            log::error("the route has no such parameter", [log::kv("route", self.route), log::kv("parameter", name)]);
+            throw fail(500, "internal server error");
+        };
+        try s.parse::<T>() catch _ { throw fail(400, f"`{name}` in the path cannot be read"); }
+    }
+
+    /// Query field `name` as a `T`, or `none` when it is not there. One
+    /// that does not parse is a 400.
+    pub fn query<T: FromStr>(self, name: str) throws (Failure) -> T | none { try self.query_form().opt::<T>(name) }
+
+    /// Every field of the query.
+    pub fn query_form(self) -> Form { Form::parse(self.request.uri.query ?? "") }
+
+    /// The value of cookie `name`, as the client sent it.
+    pub fn cookie(self, name: str) -> str | none {
+        for h in self.request.headers.get_all("cookie") {
+            for (k, v) in http::parse_cookie_header(h) {
+                if k == name { return v; }
+            }
+        }
+        none
+    }
+
+    /// The body, up to `Router::max_body` (413 past it).
+    pub async fn bytes(self) throws (Failure) -> List<u8> {
+        let large = f"the body is larger than {self.max_body} bytes";
+        if let n: u64 = self.request.body.len() {
+            if n > self.max_body as u64 { throw fail(413, large); }
+        }
+        try await self.request.body.bytes(self.max_body) catch e: HttpError {
+            throw match e.kind {
+                ErrorKind::TooLarge => fail(413, large),
+                ErrorKind::Timeout => fail(408, "the body did not arrive in time"),
+                _ => fail(400, "the body cannot be read"),
+            };
+        }
+    }
+
+    /// The body as UTF-8 text.
+    pub async fn text(self) throws (Failure) -> str {
+        let b = try await self.bytes();
+        try str::from_utf8(b) catch _ { throw fail(400, "the body is not UTF-8"); }
+    }
+
+    /// The JSON body as a `T`: a type with `#[derive(json::Json)]`, or
+    /// `json::Value`. The request must say that it is JSON (415): a form on
+    /// another site cannot, so it cannot pose as one of our own calls.
+    ///
+    /// ```nabi
+    /// use router::{Context, Failure, Response};
+    ///
+    /// #[derive(json::Json)]
+    /// struct NewUser { name: str; age: u8 = 0; }
+    ///
+    /// async fn create(c: Context) throws (Failure) -> Response {
+    ///     let u: NewUser = try await c.json();
+    ///     router::json(u, status: 201)
+    /// }
+    /// ```
+    pub async fn json<T: FromJson>(self) throws (Failure) -> T {
+        let m = self.media();
+        if m != "application/json" && !(m.starts_with("application/") && m.ends_with("+json")) {
+            throw fail(415, "the body must be JSON, sent with `content-type: application/json`");
+        }
+        let s = try await self.text();
+        try json::from_str::<T>(s) catch e { throw fail(400, f"the JSON body cannot be read: {e}"); }
+    }
+
+    /// The fields of an HTML form body. For a form with files use
+    /// `http::multipart::Reader::new(c.request)`.
+    pub async fn form(self) throws (Failure) -> Form {
+        if self.media() != "application/x-www-form-urlencoded" {
+            throw fail(415, "the body must be a form, sent with `content-type: application/x-www-form-urlencoded`");
+        }
+        Form::parse(try await self.text())
+    }
+
+    /// The media type of the body, lowercase, without its parameters.
+    fn media(self) -> str { ((self.header("content-type") ?? "").split(";").next() ?? "").trim().to_lowercase() }
+
+    /// Start a span under the request's.
+    #[cfg(feature = "trace")]
+    pub fn start(self, name: str, fields: List<log::Field> | none = none) -> trace::Span { trace::span(name, fields, self.span) }
+}

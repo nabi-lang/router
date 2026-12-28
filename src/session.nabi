@@ -1,0 +1,215 @@
+//! Sessions kept in a signed cookie.
+
+use pkg::{Context, Middleware, Next, fail};
+use core::crypto::{HashAlgorithm, Hmac, hkdf};
+use core::encoding::base64;
+use http::{Response, SetCookie};
+use json::Value;
+use std::time::SystemTime;
+
+/// Browsers drop larger cookies.
+const MAX_COOKIE: usize = 4000;
+const MIN_KEY: usize = 32;
+
+/// When a browser sends the cookie along from another site.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SameSite {
+    /// Only when the user follows a link here, never with a form post or a
+    /// script's request.
+    Lax,
+    /// Not even then.
+    Strict,
+}
+
+/// How `sessions` works. Every field but `keys` has a default.
+///
+/// ```nabi
+/// let key = std::random::bytes(32).map(|b| f"{b:02x}").to_list().join("");
+/// let c = router::SessionConfig { keys: [key] };
+/// assert(c.max_age == Duration::days(7) && !f"{c:?}".contains(key));
+/// ```
+#[derive(Clone)]
+pub struct SessionConfig {
+    /// Secrets of at least 32 random bytes, from the environment and never
+    /// from the source. The first signs; the others are still accepted, so
+    /// a key can be replaced without logging everyone out.
+    pub keys: List<str>;
+    /// The cookie's name. With `__Host-` before it, browsers take it from
+    /// this host over HTTPS only.
+    pub name: str = "session";
+    /// How long a session lasts after its last use.
+    pub max_age: Duration = Duration::days(7);
+    pub same_site: SameSite = SameSite::Lax;
+    /// Let the cookie travel without TLS, for trying things out on this
+    /// machine. Anyone on the way can then take the session over.
+    pub allow_plain_http: bool = false;
+}
+
+impl Debug for SessionConfig {
+    fn fmt(self, ref f: Formatter) throws (FmtError) {
+        try f.write_str(f"SessionConfig {{ keys: {self.keys.len()} (hidden), name: {self.name:?}, max_age: {self.max_age:?}, same_site: {self.same_site:?}, allow_plain_http: {self.allow_plain_http} }}");
+    }
+}
+
+struct State {
+    /// `sessions` is at work for this request.
+    ready: bool;
+    vals: Dict<str, str>;
+    changed: bool;
+}
+
+/// What is remembered of a client between requests: short texts by name.
+/// It lives in a cookie of the client's, signed so that it cannot be
+/// changed, but not encrypted: the client can read it. Keep an id in it,
+/// not a secret. An old cookie works until it expires, so a session that
+/// must be ended for sure needs a record on the server.
+///
+/// ```nabi
+/// use router::{Context, Response, Router, SessionConfig, Tester};
+/// let key = std::random::bytes(32).map(|b| f"{b:02x}").to_list().join("");
+/// let app = Router::new()
+///     .with(try! router::sessions(SessionConfig { keys: [key], allow_plain_http: true }))
+///     .post("/login", async |c: Context| { try c.session.set("user", "7"); router::no_content() })
+///     .get("/me", async |c: Context| Response::text(c.session.get("user") ?? "nobody"));
+/// let t = Tester::new(app);
+/// assert(task::block_on(t.get("/me")).text() == "nobody");
+/// _ = task::block_on(t.post_form("/login", []));
+/// assert(task::block_on(t.get("/me")).text() == "7");
+/// ```
+pub struct Session {
+    st: Mutex<State>;
+}
+
+impl Session {
+    pub(pkg) fn absent() -> Session { Session { st: Mutex::new(State { ready: false, vals: Dict::new(), changed: false }) } }
+
+    /// The value kept under `key`.
+    pub fn get(self, key: str) -> str | none {
+        using g = self.st.lock() { g.get().vals.get(key) }
+    }
+
+    /// Keep `value` under `key`.
+    pub fn set(self, key: str, value: str) throws (pkg::Failure) {
+        try self.check();
+        using g = self.st.lock() { g.update(|s| { s.vals[key] = value; s.changed = true; s }); }
+    }
+
+    /// Forget `key`.
+    pub fn remove(self, key: str) throws (pkg::Failure) {
+        try self.check();
+        using g = self.st.lock() { g.update(|s| { if s.vals.remove(key) is str { s.changed = true; } s }); }
+    }
+
+    /// Forget everything: log out. Do it before a login too, so nothing
+    /// from before is carried over.
+    pub fn clear(self) throws (pkg::Failure) {
+        try self.check();
+        using g = self.st.lock() { g.update(|s| { s.vals.clear(); s.changed = true; s }); }
+    }
+
+    fn check(self) throws (pkg::Failure) {
+        if using g = self.st.lock() { g.get().ready } { return; }
+        log::error("sessions are not set up: add `.with(try router::sessions(..))` to the router");
+        throw fail(500, "internal server error");
+    }
+}
+
+/// Middleware that reads the session from its cookie and writes it back
+/// when it changed. Throws when a key is too short.
+pub fn sessions(cfg: SessionConfig) throws (ValueError) -> Middleware {
+    if cfg.keys.is_empty() { throw ValueError::new("`SessionConfig.keys` is empty: make a key with `openssl rand -hex 32` and pass it in the environment"); }
+    for k in cfg.keys {
+        if k.len() < MIN_KEY { throw ValueError::new(f"a session key has {k.len()} bytes, and needs {MIN_KEY} random ones: make it with `openssl rand -hex 32`"); }
+    }
+    if cfg.max_age.as_secs() < 1 { throw ValueError::new("`SessionConfig.max_age` must be at least a second"); }
+    let name = if cfg.allow_plain_http || cfg.name.starts_with("__Host-") { cfg.name } else { "__Host-" + cfg.name };
+    if !http::uri::percent_encode(name).eq(name) { throw ValueError::new("`SessionConfig.name` takes letters, digits, `-` and `_`"); }
+    // One secret may serve several uses: this one gets a key of its own.
+    let sha = HashAlgorithm::Sha256;
+    let keys: List<FrozenList<u8>> = List::new();
+    for k in cfg.keys {
+        let own = try! hkdf::expand(sha, hkdf::extract(sha, "nabi router", k), "session cookie v1", 32);
+        keys.push(own.as_bytes().to_list().freeze());
+    }
+    let box = Jar { name: name, keys: keys.freeze(), max_age: cfg.max_age.as_secs(), secure: !cfg.allow_plain_http, site: if cfg.same_site == SameSite::Lax { "Lax" } else { "Strict" } };
+    async |c: Context, next: Next| { await box.around(c, next) }
+}
+
+struct Jar {
+    name: str;
+    keys: FrozenList<FrozenList<u8>>;
+    max_age: i64;
+    secure: bool;
+    site: str;
+}
+
+fn now() -> i64 { SystemTime::now().unix_secs() }
+
+impl Jar {
+    async fn around(self, c: Context, next: Next) -> Response {
+        let (vals, left) = match c.cookie(self.name) {
+            s: str => self.open(s) ?? (Dict::<str, str>::new(), 0i64),
+            none => (Dict::<str, str>::new(), 0i64),
+        };
+        let had = left > 0;
+        let s = c.session.st;
+        using g = s.lock() { g.set(State { ready: true, vals: vals, changed: false }); }
+        let id = c.id;
+        let r = await next.run(c);
+        let end = using g = s.lock() { g.get_clone() };
+        // Kept alive once half its time is gone.
+        let old = had && !end.vals.is_empty() && left < self.max_age / 2;
+        if !end.changed && !old { return r; }
+        if end.vals.is_empty() && !had { return r; }
+        let age = if end.vals.is_empty() { 0 } else { self.max_age };
+        let v = if end.vals.is_empty() { "" } else { self.seal(end.vals) };
+        if v.len() > MAX_COOKIE {
+            log::error("the session is too large for a cookie: keep less in it", [log::kv("request_id", id), log::kv("bytes", v.len())]);
+            return fail(500, "internal server error").response(id);
+        }
+        let ck = SetCookie { name: self.name, value: v, max_age: age, path: "/", secure: self.secure, http_only: true, same_site: self.site };
+        r.headers.append("set-cookie", try ck.to_header() catch _ { return fail(500, "internal server error").response(id); });
+        // A cache must not hand one client's cookie to another.
+        r.headers.insert("cache-control", "no-store");
+        r
+    }
+
+    fn mac(self, key: FrozenList<u8>, body: str) -> List<u8> { Hmac::mac(HashAlgorithm::Sha256, key.to_list(), f"{self.name}={body}") }
+
+    /// `body.signature`; the body is JSON with the values and the end of
+    /// the session.
+    fn seal(self, vals: Dict<str, str>) -> str {
+        let d: Dict<str, Value> = Dict::new();
+        for (k, v) in vals { d[k] = Value::Str(v); }
+        let o: Dict<str, Value> = Dict::new();
+        o["e"] = Value::Int((now() + self.max_age).into());
+        o["v"] = Value::Object(d);
+        let body = base64::encode(Value::Object(o).to_str(), base64::URL_SAFE_NO_PAD);
+        f"{body}.{base64::encode(self.mac(self.keys[0], body), base64::URL_SAFE_NO_PAD)}"
+    }
+
+    /// The values of a cookie of ours and the seconds it has left; `none`
+    /// for any other. Nothing is read before the signature is checked.
+    fn open(self, s: str) -> (Dict<str, str>, i64) | none {
+        if s.len() > MAX_COOKIE { return none; }
+        let (body, sig) = s.split_once(".")?;
+        let tag = (try? base64::decode(sig, base64::URL_SAFE_NO_PAD))?;
+        let good = false;
+        for k in self.keys {
+            if Hmac::verify(HashAlgorithm::Sha256, k.to_list(), f"{self.name}={body}", tag) { good = true; }
+        }
+        if !good { return none; }
+        let text = (try? str::from_utf8((try? base64::decode(body, base64::URL_SAFE_NO_PAD))?))?;
+        let v = (try? json::parse(text))?;
+        let end = v.get("e")?.as_int()?.to_i64()?;
+        let left = end - now();
+        if left <= 0 { return none; }
+        let out: Dict<str, str> = Dict::new();
+        for (k, x) in v.get("v")?.as_object()? { out[k] = x.as_str()?; }
+        (out, left)
+    }
+}
+
+impl Clone for State {
+    fn clone(self) -> State { State { ready: self.ready, vals: self.vals.clone(), changed: self.changed } }
+}

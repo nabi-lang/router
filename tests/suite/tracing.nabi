@@ -1,0 +1,43 @@
+use pkg::{Context, Method, Response, Router, Tester, fail, tracing};
+use trace::{Kind, Memory, PointValue, Status};
+
+const CALLER: str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+fn app(trust: bool) -> (Memory, Tester) {
+    let out = Memory::new();
+    trace::install(trace::Tracer::new("t").exporter(out));
+    let r = Router::new().with(tracing(trust))
+        .get("/users/{id}", async |c: Context| { c.start("work").end(); Response::text("x") })
+        .get("/bad", async |c: Context| { if true { throw fail(500, "no"); } Response::text("") });
+    (out, Tester::new(r))
+}
+
+#[test]
+fn spans() {
+    let (out, t) = app(false);
+    task::block_on(async {
+        let r = await t.send(t.request(Method::GET, "/users/7?token=hush").header("traceparent", CALLER));
+        let l = out.spans();
+        let (w, s) = (l[0], l[1]);
+        assert(w.name == "work" && w.parent == s.context && s.parent == none && s.kind == Kind::Server);
+        assert(s.context.trace_id() != "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert(s.field("http.response.status_code") == log::Value::Int(200) && s.field("url.path") == log::Value::Str("/users/7"));
+        assert(s.field("request.id") == log::Value::Str(r.header("x-request-id") ?? "") && !f"{s:?}".contains("hush"));
+        out.clear();
+        _ = await t.get("/bad");
+        _ = await t.get("/nope/1234");
+        _ = await t.send(t.request(try! Method::parse("BREW"), "/"));
+        let l = out.spans();
+        assert(l[0].status == Status::Error("answered 500"));
+        assert(l[1].name == "GET" && l[2].name == "_OTHER", f"{l[1].name} {l[2].name}");
+    });
+    let m = trace::metrics().iter().find(|m| m.name == "http.server.request.duration") ?? panic("no metric");
+    assert(m.points.len() == 4 && m.points[0].value is PointValue::Values);
+}
+
+#[test]
+fn a_trusted_caller() {
+    let (out, t) = app(true);
+    _ = task::block_on(t.send(t.request(Method::GET, "/users/7").header("traceparent", CALLER)));
+    assert_eq(out.spans()[1].context.trace_id(), "4bf92f3577b34da6a3ce929d0e0e4736");
+}

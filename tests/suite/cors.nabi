@@ -1,0 +1,51 @@
+use pkg::{Context, Cors, Method, Reply, Response, Router, Tester, cors, fail};
+
+fn call(c: Cors, m: Method, origin: str, asks: str | none = none) -> Reply {
+    let t = Tester::new(Router::new().with(try cors(c) catch e { panic(f"{e}"); }).get("/", async |c: Context| {
+        if c.header("x-bad") is str { throw fail(400, "bad"); }
+        Response::text("hi")
+    }));
+    let r = t.request(m, "/");
+    if !origin.is_empty() { r.headers.append("origin", origin); }
+    if let a: str = asks { r.headers.append("access-control-request-method", a); }
+    task::block_on(t.send(r))
+}
+
+const APP: str = "https://app.example";
+
+#[test]
+fn listed_origins() {
+    let c = Cors { origins: [APP], credentials: true };
+    let r = call(c, Method::GET, APP);
+    assert(r.text() == "hi" && r.header("access-control-allow-origin") == APP && r.header("access-control-allow-credentials") == "true" && r.header("vary") == "origin");
+    for o in ["", "https://app.example.evil", "https://evil.example", "http://app.example", "null", "https://APP.example", "https://app.example:444"] {
+        let r = call(c, Method::GET, o);
+        assert(r.status == 200 && r.header("access-control-allow-origin") is none && r.header("vary") == "origin", o);
+    }
+}
+
+#[test]
+fn preflight() {
+    let c = Cors { origins: [APP], methods: ["GET", "PUT"], max_age: Duration::secs(60) };
+    let r = call(c, Method::OPTIONS, APP, "PUT");
+    assert(r.status == 204 && r.body.is_empty());
+    assert(r.header("access-control-allow-methods") == "GET, PUT" && r.header("access-control-allow-headers") == "content-type, authorization" && r.header("access-control-max-age") == "60");
+    assert(call(c, Method::OPTIONS, "https://evil.example", "PUT").header("access-control-allow-methods") is none);
+    // A plain OPTIONS is none of our business.
+    assert(call(c, Method::OPTIONS, APP).header("allow") == "GET, HEAD, OPTIONS");
+}
+
+#[test]
+fn any_origin() {
+    let r = call(Cors { origins: ["*"] }, Method::GET, "https://x.example");
+    assert(r.header("access-control-allow-origin") == "*" && r.header("access-control-allow-credentials") is none);
+}
+
+#[test]
+fn settings() {
+    for o in ["https://app.example/", "app.example", "https://app.example/a", "https://App.example", "", "https://u@app.example", "ftp://a"] {
+        assert((try? cors(Cors { origins: [o] })) is none, o);
+    }
+    assert((try? cors(Cors { origins: [] })) is none && (try? cors(Cors { origins: ["*"], credentials: true })) is none);
+    assert((try? cors(Cors { origins: [APP], headers: ["a\r\nb"] })) is none);
+}

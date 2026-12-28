@@ -1,0 +1,111 @@
+//! Serving an `App`: `Router::serve`, and `App::server` for a server of
+//! one's own.
+
+use pkg::{App, Router};
+use http::{HttpError, Request, Server, ServerConfig};
+use log::kv;
+use std::net::tls;
+use std::process;
+
+/// How `serve` runs. Every field has a default.
+pub struct ServeOptions {
+    /// How long requests under way may take once the program is told to
+    /// stop.
+    pub grace: Duration = Duration::secs(30);
+    /// The certificate and key to serve HTTPS with. A service behind a
+    /// proxy that does TLS leaves it out.
+    pub tls: tls::ServerConfig | none = none;
+    /// The http server's own limits and timeouts.
+    pub http: ServerConfig = ServerConfig {};
+}
+
+impl Router {
+    /// Serve on `addr` (`"127.0.0.1:8080"`) until the program is told to
+    /// stop: Ctrl-C, or SIGTERM from a service manager. Then no request is
+    /// taken any more, those under way are finished, and this returns. A
+    /// second signal ends the program at once.
+    ///
+    /// ```nabi norun
+    /// use router::{Context, Response, Router};
+    ///
+    /// async fn main() throws {
+    ///     let app = Router::new().get("/", async |c: Context| Response::text("hi"));
+    ///     try await app.serve("127.0.0.1:8080");
+    ///     println("goodbye");
+    /// }
+    /// ```
+    pub async fn serve(self, addr: str, options: ServeOptions | none = none) throws (HttpError) { try await self.build().serve(addr, options); }
+}
+
+/// The server and a stop signal's way to it.
+struct Stop {
+    tx: Mutex<List<Sender<i32>>>;
+    asked: Atomic<bool>;
+}
+
+impl Stop {
+    fn ask(self) {
+        if self.asked.swap(true) { process::exit(130); }
+        self.done();
+    }
+
+    /// Close the channel: whoever waits on it goes on.
+    fn done(self) {
+        using g = self.tx.lock() {
+            while let s: Sender<i32> = g.get().pop() { s.close(); }
+        }
+    }
+}
+
+impl App {
+    /// A server for this app, bound to `addr` (port 0: a free one). It is
+    /// the http package's: `run`, `local_addr` and `shutdown` are there.
+    ///
+    /// ```nabi
+    /// use router::{Context, Response, Router};
+    /// async fn main() throws (http::HttpError) {
+    ///     let s = try Router::new().get("/", async |c: Context| Response::text("hi")).build().server("127.0.0.1:0");
+    ///     let run = task::spawn(async { try await s.run() catch _ {}; 0 });
+    ///     let r = try await http::get(f"http://{try s.local_addr()}/");
+    ///     assert(try await r.body.text() == "hi");
+    ///     await s.shutdown();
+    ///     _ = await run;
+    /// }
+    /// ```
+    pub fn server(self, addr: str, options: ServeOptions | none = none) throws (HttpError) -> Server {
+        let o = options ?? ServeOptions {};
+        let h: http::Handler = |r: Request| self.handle(r);
+        match o.tls {
+            t: tls::ServerConfig => try Server::bind_tls(addr, h, t, o.http),
+            none => try Server::bind(addr, h, o.http),
+        }
+    }
+
+    /// `Router::serve` for a finished app.
+    pub async fn serve(self, addr: str, options: ServeOptions | none = none) throws (HttpError) {
+        let o = options ?? ServeOptions {};
+        let grace = o.grace;
+        let s = try self.server(addr, o);
+        let (tx, rx) = channel::<i32>();
+        let stop = Stop { tx: Mutex::new([tx]), asked: Atomic::new(false) };
+        for sig in [process::Signal::Interrupt, process::Signal::Terminate] {
+            // Windows has no SIGTERM to handle.
+            try process::on_signal(sig, || stop.ask()) catch _ {};
+        }
+        let watch = task::spawn(async {
+            _ = await rx.recv_async();
+            await s.shutdown(grace);
+            0
+        });
+        log::info("listening", [kv("address", f"{try s.local_addr()}")]);
+        try await s.run() catch e: HttpError {
+            stop.done();
+            _ = await watch;
+            throw e;
+        };
+        stop.done();
+        // Until the requests under way are done.
+        _ = await watch;
+        log::info("stopped");
+    }
+}

@@ -1,0 +1,17 @@
+// Tests: routing, what handlers read and answer, errors, middleware,
+// sessions, CORS, static files, and a server on loopback.
+
+mod bodies;
+mod cors;
+mod errors;
+mod files;
+mod routes;
+mod serve;
+mod session;
+#[cfg(feature = "trace")]
+mod tracing;
+
+use pkg::{Reply, Router, Tester};
+
+/// GET `target` from a fresh tester of `r`.
+pub fn get(r: Router, target: str) -> Reply { task::block_on(Tester::new(r).get(target)) }

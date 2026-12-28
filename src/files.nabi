@@ -1,0 +1,155 @@
+//! Static files.
+
+use pkg::{Context, Failure, fail};
+use core::io::{IoError, IoErrorKind, SeekFrom};
+use http::{Body, BodyWriter, Response, StatusCode};
+use std::fs::{Access, Dir, OpenFlags};
+use std::time::SystemTime;
+
+/// Files up to this size are sent in one piece.
+const WHOLE: u64 = 262144;
+const PART: usize = 262144;
+
+/// A file as it was at one moment, and some of its bytes.
+struct Seen {
+    len: u64;
+    changed: SystemTime;
+    data: List<u8>;
+}
+
+fn missing() -> Failure { fail(404, "there is nothing here") }
+
+/// The file under directory `root` that the `path` parameter names.
+pub(pkg) async fn serve(c: Context, root: str) throws (Failure) -> Response {
+    let segs = clean(try c.param::<str>("path")) ?? { throw missing(); };
+    let m = try await look(root, segs, 0, 0) catch _: IoError { throw missing(); };
+    let tag = f"W/\"{m.len:x}-{m.changed.unix_nanos():x}\"";
+    let r = Response::new(StatusCode::OK);
+    r.headers.insert("etag", tag);
+    r.headers.insert("last-modified", m.changed.to_http_date());
+    // Ask again each time; the answer is usually "not modified".
+    r.headers.insert("cache-control", "no-cache");
+    // The browser must not guess a type of its own.
+    r.headers.insert("x-content-type-options", "nosniff");
+    if fresh(c, tag, m.changed) { return r.with_status(StatusCode::NOT_MODIFIED); }
+    r.headers.insert("content-type", type_of(segs[segs.len() - 1]));
+    if m.len <= WHOLE {
+        let f = try await look(root, segs, 0, WHOLE as usize) catch _: IoError { throw missing(); };
+        return r.with_body(Body::from_bytes(f.data));
+    }
+    let (w, body) = Body::channel(1, m.len);
+    _ = task::spawn(pump(root, segs, m, w));
+    r.with_body(body)
+}
+
+/// `read` on a thread that may block. The async file calls of std are not
+/// used: up to Nabi 0.2.16 the compiler refuses them here
+/// ("`task::spawn_blocking` would move a future to another thread").
+async fn look(root: str, segs: List<str>, from: u64, n: usize) throws (IoError) -> Seen {
+    let own = segs.clone().freeze();
+    let r = await task::spawn_blocking(|| -> Result<Seen, IoError> { Result::catching(|| try read(root, own, from, n)) });
+    try r.get()
+}
+
+/// The path's parts when they name something below a directory on every
+/// system, and nothing hidden.
+fn clean(path: str) -> List<str> | none {
+    let segs = path.split("/").to_list();
+    if segs[segs.len() - 1].is_empty() { segs[segs.len() - 1] = "index.html"; }
+    for s in segs {
+        // A leading dot covers `.`, `..` and `.git`; the others mean
+        // something to Windows.
+        if s.is_empty() || s.starts_with(".") || s.ends_with(".") || s.ends_with(" ") || s.contains("\\") || s.contains(":") || s.chars().any(|c| c.is_control()) { return none; }
+    }
+    segs
+}
+
+/// Up to `n` bytes from `from` of the plain file at `segs` below `root`,
+/// reached through no symbolic link.
+fn read(root: str, segs: FrozenList<str>, from: u64, n: usize) throws (IoError) -> Seen {
+    using d = try Dir::root().open_dir(root);
+    let at = "";
+    for (i, s) in segs.iter().enumerate() {
+        at = if at.is_empty() { s } else { at + "/" + s };
+        let m = try d.symlink_metadata(at);
+        // A pipe or a device could hold the request for ever.
+        if i + 1 < segs.len() && !m.is_dir() || i + 1 == segs.len() && !m.is_file() { throw IoError::new(IoErrorKind::NotFound, "not a plain file"); }
+    }
+    using f = try d.open(at, Access::ReadOnly, OpenFlags { follow_symlinks: false });
+    let m = try f.metadata();
+    let left = m.len().saturating_sub(from).min(n as u64) as usize;
+    let data = List::filled(left, 0u8);
+    if left > 0 {
+        if from > 0 { _ = try f.seek(SeekFrom::Start(from)); }
+        try f.read_exact(data);
+    }
+    Seen { len: m.len(), changed: try m.modified(), data: data }
+}
+
+/// Send the file part by part. It is opened for each: a slow client holds
+/// neither a file nor a thread.
+async fn pump(root: str, segs: List<str>, first: Seen, w: BodyWriter) {
+    let at = 0u64;
+    while at < first.len {
+        let s: Seen | none = try await look(root, segs, at, PART) catch _: IoError { none };
+        let same = match s {
+            x: Seen => x.len == first.len && x.changed == first.changed,
+            none => false,
+        };
+        if !same {
+            // Half of one version and half of another is neither.
+            await w.fail(http::HttpError::new(http::ErrorKind::Io, "the file changed while it was sent"));
+            return;
+        }
+        let part = s?.data ?? [];
+        at += part.len() as u64;
+        let gone = false;
+        try await w.send(part) catch _ { gone = true; };
+        if gone { return; }
+    }
+    w.finish();
+}
+
+/// Whether the client has this version already.
+fn fresh(c: Context, tag: str, changed: SystemTime) -> bool {
+    if let l: str = c.header("if-none-match") {
+        return l.trim() == "*" || l.split(",").any(|t| t.trim().trim_start_matches("W/") == tag[2:]);
+    }
+    let since = c.header("if-modified-since") ?? { return false; };
+    let t = try SystemTime::parse_http_date(since) catch _ { return false; };
+    changed.unix_secs() <= t.unix_secs()
+}
+
+fn type_of(name: str) -> str {
+    let ext = match name.rfind(".") {
+        i: usize => name[i + 1:].to_lowercase(),
+        none => "",
+    };
+    match ext {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "wasm" => "application/wasm",
+        "pdf" => "application/pdf",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        _ => "application/octet-stream",
+    }
+}
