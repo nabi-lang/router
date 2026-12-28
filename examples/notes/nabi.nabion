@@ -6,9 +6,6 @@ Package {
     description: "An example service: notes in PostgreSQL behind a small web API, traced",
     license: "MIT OR Apache-2.0",
     deps: {
-        // The order matters up to Nabi 0.2.16: a package built after `log`
-        // that does not depend on it fails with "cannot find type
-        // `::log::JsonSink`". `postgres` does not, so it goes first.
         "postgres": Dep::path("../../../postgres", version: "^0.1"),
         "json": Dep::version("^0.2"),
         "router": Dep::path("../..", version: "^0.1", features: ["trace"]),

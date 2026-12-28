@@ -42,9 +42,7 @@ pub(pkg) async fn serve(c: Context, root: str) throws (Failure) -> Response {
     r.with_body(body)
 }
 
-/// `read` on a thread that may block. The async file calls of std are not
-/// used: up to Nabi 0.2.16 the compiler refuses them here
-/// ("`task::spawn_blocking` would move a future to another thread").
+/// `read` on a thread that may block: one trip for all its file calls.
 async fn look(root: str, segs: List<str>, from: u64, n: usize) throws (IoError) -> Seen {
     let own = segs.clone().freeze();
     let r = await task::spawn_blocking(|| -> Result<Seen, IoError> { Result::catching(|| try read(root, own, from, n)) });

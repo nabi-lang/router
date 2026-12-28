@@ -155,9 +155,6 @@ of its own under a prefix. The package brings:
   compression for answers), no HTTP/3, no templates.
 - The client's address is not known to handlers yet: the `http` package
   does not pass it on.
-- Up to Nabi 0.2.16 the order of `deps` in `nabi.nabion` matters: list
-  packages that do not use `log`, such as `postgres`, before `router`.
-  Otherwise the build fails with ``cannot find type `::log::JsonSink` ``.
 - On wasm32-wasip2 it serves too, on one thread, but there are no signals
   to stop it with: use `App::server` and `shutdown`.
 

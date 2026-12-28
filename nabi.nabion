@@ -9,9 +9,6 @@ Package {
     keywords: ["web", "router", "http", "server", "middleware"],
     categories: ["web-programming", "network-programming"],
     deps: {
-        // `log` after `http` and `json`: up to Nabi 0.2.16 a package built
-        // after `log` that does not depend on it fails with "cannot find
-        // type `::log::JsonSink`".
         "http": Dep::version("^0.2"),
         "json": Dep::version("^0.2"),
         "log": Dep::version("^0.2"),
