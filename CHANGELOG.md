@@ -2,7 +2,7 @@
 
 All notable changes to this package. Versions follow semver, independent of the Nabi toolchain.
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-30)
 
 First release.
 
@@ -16,4 +16,4 @@ First release.
 - Middleware `sessions` (signed cookies), `cors`, `timeout`, and with the
   `trace` feature `tracing`.
 - `serve` with graceful shutdown; `Tester` for tests without a socket.
-- Needs Nabi 0.2 or later.
+- Needs Nabi 0.2.17 or later.

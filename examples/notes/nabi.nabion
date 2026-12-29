@@ -1,7 +1,7 @@
 Package {
     name: "notes",
     version: "0.1.0",
-    nabi_version: "0.2.0",
+    nabi_version: "0.2.17",
     toolchain: "0.2",
     description: "An example service: notes in PostgreSQL behind a small web API, traced",
     license: "MIT OR Apache-2.0",

@@ -1,7 +1,7 @@
 Package {
     name: "router",
     version: "0.1.0",
-    nabi_version: "0.2.0",
+    nabi_version: "0.2.17",
     toolchain: "0.2",
     description: "Web services on the http package: routes, typed parameters, JSON, forms, middleware, sessions, CORS, static files, graceful shutdown and tests without a socket",
     license: "MIT OR Apache-2.0",
@@ -9,7 +9,7 @@ Package {
     keywords: ["web", "router", "http", "server", "middleware"],
     categories: ["web-programming", "network-programming"],
     deps: {
-        "http": Dep::version("^0.2"),
+        "http": Dep::version("^0.2.2"),
         "json": Dep::version("^0.2"),
         "log": Dep::version("^0.2"),
         "trace": Dep::path("../trace", version: "^0.1", optional: true),

@@ -21,7 +21,7 @@ nabi add router
 nabi add router --features trace     # spans and metrics, with the trace package
 ```
 
-Needs Nabi 0.2 or later.
+Needs Nabi 0.2.17 or later.
 
 ## Usage
 

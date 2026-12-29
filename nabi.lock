@@ -11,17 +11,17 @@ Lock {
         },
         Locked {
             name: "http",
-            version: "0.2.1",
+            version: "0.2.2",
             source: Dep::registry("https://github.com/nabi-lang/packages-index"),
-            commit: "4359774b1541d444ebeb8f938d677d0257b94b06",
-            tree: "ca0a51cc3c91e5d2dd1e1c4d0f95873c09876d4f",
+            commit: "0413e41c835cec901533bfb8ed994947e121b374",
+            tree: "addf91a319946d77b680e5a9b019b647b5bf3910",
         },
         Locked {
             name: "json",
-            version: "0.2.0",
+            version: "0.2.2",
             source: Dep::registry("https://github.com/nabi-lang/packages-index"),
-            commit: "d2b2250788ec21be785ec17720cb1a92e502ae8b",
-            tree: "fc859199706e4e99d7cb89623a9a34def939251c",
+            commit: "018d08b28f708f12f6b26346405426405d731aeb",
+            tree: "7b0e21b998e36e7f1baf2714a7501ce683d2712d",
         },
         Locked {
             name: "log",
