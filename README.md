@@ -151,10 +151,12 @@ of its own under a prefix. The package brings:
 
 - A panic in a handler ends the program, as anywhere in Nabi: `throw`,
   do not index past the end.
-- No ranges and no compression of static files (`ServeOptions.http` has
+- One range of a static file per request; asked for several, the whole
+  file is sent. No compression of static files (`ServeOptions.http` has
   compression for answers), no HTTP/3, no templates.
-- The client's address is not known to handlers yet: the `http` package
-  does not pass it on.
+- `Context::peer` is the other end of the connection. Behind a proxy that
+  is the proxy, and only its header (`x-forwarded-for`) knows the client:
+  trust it only when every request comes through your proxy.
 - On wasm32-wasip2 it serves too, on one thread, but there are no signals
   to stop it with: use `App::server` and `shutdown`.
 

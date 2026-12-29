@@ -4,6 +4,7 @@ use pkg::{Failure, Form, Session, fail};
 use core::str::FromStr;
 use http::{ErrorKind, HttpError, Method, Request};
 use json::FromJson;
+use std::net::SocketAddr;
 
 /// A request, and what the router knows about it. Handlers and
 /// middleware get one. Every method that reads something the client sent
@@ -45,6 +46,10 @@ impl Context {
 
     /// The path as it was sent, with its percent-escapes.
     pub fn path(self) -> str { self.request.uri.path }
+
+    /// The address of the other end of the connection: the client's, or
+    /// the proxy's when one is in front. `none` in a test.
+    pub fn peer(self) -> SocketAddr | none { self.request.peer }
 
     /// The first value of header `name`.
     pub fn header(self, name: str) -> str | none { self.request.headers.get(name) }

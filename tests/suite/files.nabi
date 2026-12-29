@@ -38,11 +38,44 @@ fn serves() {
     assert(b.body.len() == 1000000 && b.body[999999] == (999999 % 251) as u8 && b.body[262144] == (262144 % 251) as u8);
     let tag = a.header("etag") ?? "";
     let day = a.header("last-modified") ?? "";
-    for (n, v) in [("if-none-match", tag), ("if-none-match", "\"x\", " + tag), ("if-none-match", tag[2:]), ("if-none-match", "*"), ("if-modified-since", day)] {
+    for (n, v) in [("if-none-match", tag), ("if-none-match", "\"x\", " + tag), ("if-none-match", "W/" + tag), ("if-none-match", "*"), ("if-modified-since", day)] {
         let r = get(r, "/static/a.txt", n, v);
         assert(r.status == 304 && r.body.is_empty() && r.header("etag") == tag, v);
     }
     for (n, v) in [("if-none-match", "\"x\""), ("if-modified-since", "Thu, 01 Jan 1970 00:00:00 GMT"), ("if-modified-since", "x")] { assert(get(r, "/static/a.txt", n, v).status == 200, v); }
+}
+
+#[test]
+fn parts() {
+    let (_d, r) = site();
+    let whole = get(r, "/static/a.txt");
+    assert(whole.header("accept-ranges") == "bytes");
+    for (range, want, at) in [
+        ("bytes=0-1", "he", "0-1"), ("bytes=1-", "ello", "1-4"), ("bytes=-2", "lo", "3-4"), ("bytes=4-99", "o", "4-4"),
+        ("bytes=-99", "hello", "0-4"), ("bytes=0-99999999999999999999999", "hello", "0-4"), (" bytes=2-2 ", "l", "2-2"),
+    ] {
+        let x = get(r, "/static/a.txt", "range", range);
+        assert(x.status == 206 && x.text() == want && x.header("content-range") == f"bytes {at}/5", f"{range}: {x.status} {x.text()}");
+    }
+    for range in ["bytes=5-", "bytes=9-12", "bytes=-0", "bytes=99999999999999999999999-"] {
+        let x = get(r, "/static/a.txt", "range", range);
+        assert(x.status == 416 && x.body.is_empty() && x.header("content-range") == "bytes */5", range);
+    }
+    // Several parts, other units, nonsense: all of it, as is allowed.
+    for range in ["bytes=0-0,2-3", "lines=0-1", "bytes=", "bytes=-", "bytes=3-1", "bytes=a-b", "bytes=+1-2", "bytes=1--2", "0-1"] {
+        let x = get(r, "/static/a.txt", "range", range);
+        assert(x.status == 200 && x.text() == "hello" && x.header("content-range") is none, range);
+    }
+    let t = Tester::new(r);
+    let same = |v: str| -> u16 {
+        task::block_on(t.send(t.request(Method::GET, "/static/a.txt").header("range", "bytes=0-1").header("if-range", v))).status
+    };
+    assert(same(whole.header("etag") ?? "") == 206 && same(whole.header("last-modified") ?? "") == 206);
+    assert(same("\"old\"") == 200 && same("Thu, 01 Jan 1970 00:00:00 GMT") == 200);
+    // More than goes in one piece.
+    let b = get(r, "/static/big.bin", "range", "bytes=100-699999");
+    assert(b.status == 206 && b.body.len() == 699900 && b.header("content-range") == "bytes 100-699999/1000000");
+    for i in 0..699900 { assert(b.body[i] == ((i + 100) % 251) as u8, f"byte {i}"); }
 }
 
 #[test]

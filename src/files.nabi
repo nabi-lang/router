@@ -23,7 +23,7 @@ fn missing() -> Failure { fail(404, "there is nothing here") }
 pub(pkg) async fn serve(c: Context, root: str) throws (Failure) -> Response {
     let segs = clean(try c.param::<str>("path")) ?? { throw missing(); };
     let m = try await look(root, segs, 0, 0) catch _: IoError { throw missing(); };
-    let tag = f"W/\"{m.len:x}-{m.changed.unix_nanos():x}\"";
+    let tag = f"\"{m.len:x}-{m.changed.unix_nanos():x}\"";
     let r = Response::new(StatusCode::OK);
     r.headers.insert("etag", tag);
     r.headers.insert("last-modified", m.changed.to_http_date());
@@ -33,13 +33,54 @@ pub(pkg) async fn serve(c: Context, root: str) throws (Failure) -> Response {
     r.headers.insert("x-content-type-options", "nosniff");
     if fresh(c, tag, m.changed) { return r.with_status(StatusCode::NOT_MODIFIED); }
     r.headers.insert("content-type", type_of(segs[segs.len() - 1]));
-    if m.len <= WHOLE {
-        let f = try await look(root, segs, 0, WHOLE as usize) catch _: IoError { throw missing(); };
+    r.headers.insert("accept-ranges", "bytes");
+    let part = Span { from: 0, to: m.len };
+    match asked(c, m.len, tag, r.headers.get("last-modified") ?? "") {
+        x: Span => {
+            if x.from >= x.to {
+                r.headers.insert("content-range", f"bytes */{m.len}");
+                return r.with_status(try! StatusCode::new(416));
+            }
+            r.headers.insert("content-range", f"bytes {x.from}-{x.to - 1}/{m.len}");
+            r = r.with_status(StatusCode::PARTIAL_CONTENT);
+            part = x;
+        },
+        none => {},
+    }
+    let n = part.to - part.from;
+    if n <= WHOLE {
+        let f = try await look(root, segs, part.from, n as usize) catch _: IoError { throw missing(); };
+        // Another version by now: its bytes are not the ones announced.
+        if f.len != m.len || f.changed != m.changed { throw fail(503, "the file is being changed"); }
         return r.with_body(Body::from_bytes(f.data));
     }
-    let (w, body) = Body::channel(1, m.len);
-    _ = task::spawn(pump(root, segs, m, w));
+    let (w, body) = Body::channel(1, n);
+    _ = task::spawn(pump(root, segs, m, part, w));
     r.with_body(body)
+}
+
+/// The bytes `from .. to` of a file; empty: none it has.
+struct Span {
+    from: u64;
+    to: u64;
+}
+
+/// The part of the file the client asks for (`Range: bytes=0-99`), or
+/// `none` for all of it: it did not ask, asked for several parts or in a
+/// way we do not know, or has an older version (`If-Range`).
+fn asked(c: Context, len: u64, tag: str, day: str) -> Span | none {
+    let spec = c.header("range")?.trim()?.strip_prefix("bytes=") ?? { return none; };
+    if let v: str = c.header("if-range") { if v.trim() != tag && v.trim() != day { return none; } }
+    let (a, b) = spec.split_once("-") ?? { return none; };
+    let digits = |s: str| s.bytes().all(|x| x >= 48u8 && x <= 57u8);
+    if !digits(a) || !digits(b) || a.is_empty() && b.is_empty() { return none; }
+    // A number past `u64` is past the end too.
+    let num = |s: str| -> u64 { try s.parse::<u64>() catch _ { u64::MAX } };
+    if a.is_empty() { return Span { from: len.saturating_sub(num(b)), to: len }; }
+    let from = num(a);
+    if b.is_empty() { return Span { from: from, to: len }; }
+    if num(b) < from { return none; }
+    Span { from: from, to: num(b).saturating_add(1).min(len) }
 }
 
 /// `read` on a thread that may block: one trip for all its file calls.
@@ -86,10 +127,10 @@ fn read(root: str, segs: FrozenList<str>, from: u64, n: usize) throws (IoError) 
 
 /// Send the file part by part. It is opened for each: a slow client holds
 /// neither a file nor a thread.
-async fn pump(root: str, segs: List<str>, first: Seen, w: BodyWriter) {
-    let at = 0u64;
-    while at < first.len {
-        let s: Seen | none = try await look(root, segs, at, PART) catch _: IoError { none };
+async fn pump(root: str, segs: List<str>, first: Seen, span: Span, w: BodyWriter) {
+    let at = span.from;
+    while at < span.to {
+        let s: Seen | none = try await look(root, segs, at, (span.to - at).min(PART as u64) as usize) catch _: IoError { none };
         let same = match s {
             x: Seen => x.len == first.len && x.changed == first.changed,
             none => false,
@@ -111,7 +152,7 @@ async fn pump(root: str, segs: List<str>, first: Seen, w: BodyWriter) {
 /// Whether the client has this version already.
 fn fresh(c: Context, tag: str, changed: SystemTime) -> bool {
     if let l: str = c.header("if-none-match") {
-        return l.trim() == "*" || l.split(",").any(|t| t.trim().trim_start_matches("W/") == tag[2:]);
+        return l.trim() == "*" || l.split(",").any(|t| t.trim().trim_start_matches("W/") == tag);
     }
     let since = c.header("if-modified-since") ?? { return false; };
     let t = try SystemTime::parse_http_date(since) catch _ { return false; };
