@@ -117,12 +117,12 @@ async fn members_only(c: Context, next: Next) -> Response {
 The first `with` is the outermost. `nest` puts a router with middleware
 of its own under a prefix. The package brings:
 
-| Middleware | What it does |
-|---|---|
-| `sessions(SessionConfig { keys: [key] })` | short texts by name in a signed cookie, `c.session` |
-| `cors(Cors { origins: ["https://app.example"] })` | lets other sites call this one from a browser |
-| `timeout(Duration::secs(10))` | 503 for what takes longer |
-| `tracing()` | a span and a duration for each request (feature `trace`) |
+| Middleware                                        | What it does                                             |
+| ------------------------------------------------- | -------------------------------------------------------- |
+| `sessions(SessionConfig { keys: [key] })`         | short texts by name in a signed cookie, `c.session`      |
+| `cors(Cors { origins: ["https://app.example"] })` | lets other sites call this one from a browser            |
+| `timeout(Duration::secs(10))`                     | 503 for what takes longer                                |
+| `tracing()`                                       | a span and a duration for each request (feature `trace`) |
 
 ### A whole service
 
